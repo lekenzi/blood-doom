@@ -1,7 +1,8 @@
 /// Software renderer: front-to-back BSP walk, one pixel column at a time.
 ///
-/// Solid walls close columns as they're drawn, so nothing hidden is ever painted. Every wall and
-/// flat pixel also writes its distance, which is all that sprites and see-through walls need to
+/// Solid walls close columns as they're drawn, so nothing hidden is ever painted. Floors and
+/// ceilings are gathered into horizontal strips, where distance and light stay the same. Every wall
+/// and flat pixel also writes its distance, which is all that sprites and see-through walls need to
 /// be drawn afterwards in any order.
 namespace doom.render
 
@@ -24,6 +25,16 @@ pub struct Eye { x: f64, y: f64, z: f64, angle: f64 }
 @derive(Copy)
 struct Masked { seg: u64, x1: u64, x2: u64, iz0: f64, diz: f64, uz0: f64, duz: f64 }
 
+/// A floor or ceiling as one wall segment sees it.
+@derive(Copy)
+struct Plane { height: f64, pic: u64, light: i32, sky: bool }
+
+/// The rows `top..bot` a plane covers in one column.
+@derive(Copy)
+struct Rows { top: i32, bot: i32 }
+
+const NO_ROWS: Rows = Rows { top: 0, bot: 0 }
+
 pub struct Rend {
     /// The rows still open in each column: `top[x]..bot[x]`.
     top: Vec<i32>
@@ -32,6 +43,8 @@ pub struct Rend {
     /// Distance to a plane one unit from the eye, per row.
     slope: Vec<f64>
     masked: Vec<Masked>
+    /// The column where each row's strip began: ceiling rows, then floor rows.
+    began: Vec<u64>
     open: u64
     eye: Eye
     cos: f64
@@ -51,6 +64,7 @@ pub fn Rend.new() -> Rend {
         depth: Vec.filled<f32>(W * VIEW, 0.0f32)
         slope: move slope
         masked: []
+        began: Vec.filled<u64>(VIEW * 2, 0u64)
         open: W
         eye: Eye { x: 0.0, y: 0.0, z: 0.0, angle: 0.0 }
         cos: 1.0
@@ -85,34 +99,59 @@ fn wrap(v: f64, size: u64) -> u64 {
     (if r < 0 { r + n } else { r }).to_u64()
 }
 
-fn draw_flat(mut r: Rend, g: doom.gfx.Gfx, sky: u64, mut fb: [u32], x: u64, y1: i32, y2: i32, plane: f64, pic: u64, light: i32) {
-    if y1 >= y2 { return }
+fn draw_sky(mut r: Rend, g: doom.gfx.Gfx, sky: u64, mut fb: [u32], x: u64, rows: Rows) {
+    if rows.top >= rows.bot { return }
     let side: f64 = (x.to_f64() + 0.5 - CX) / FOCAL
-    if pic == g.sky_flat {
-        let a: f64 = r.eye.angle - side.atan()
-        let u: u64 = wrap(a / std.f64.TAU * 1024.0, g.tex[sky].w)
-        let h: u64 = g.tex[sky].h
-        for y in y1.to_u64()..y2.to_u64() {
-            let v: i32 = (100.0 + (y.to_f64() + 0.5 - CY) * 0.5).to_i32()
-            let row: u64 = if v < 0 { 0 } else if v.to_u64() >= h { h - 1 } else { v.to_u64() }
-            let c: u16 = g.tex[sky].pix[u * h + row]
-            fb[y * W + x] = g.shade[(c & 0xff).to_u64()]
-            r.depth[y * W + x] = 1000000.0f32
-        }
-        return
+    let a: f64 = r.eye.angle - side.atan()
+    let u: u64 = wrap(a / std.f64.TAU * 1024.0, g.tex[sky].w)
+    let h: u64 = g.tex[sky].h
+    for y in rows.top.to_u64()..rows.bot.to_u64() {
+        let v: i32 = (100.0 + (y.to_f64() + 0.5 - CY) * 0.5).to_i32()
+        let row: u64 = if v < 0 { 0 } else if v.to_u64() >= h { h - 1 } else { v.to_u64() }
+        let c: u16 = g.tex[sky].pix[u * h + row]
+        fb[y * W + x] = g.shade[(c & 0xff).to_u64()]
+        r.depth[y * W + x] = 1000000.0f32
     }
-    let base: u64 = g.flat_now[pic] * 4096
-    let dx: f64 = r.cos + side * r.sin
-    let dy: f64 = r.sin - side * r.cos
-    let height: f64 = (plane - r.eye.z).abs()
-    for y in y1.to_u64()..y2.to_u64() {
-        let z: f64 = std.f64.max(height * r.slope[y], 0.01)
-        let u: i32 = (r.eye.x + z * dx).floor().to_i32() & 63
-        let v: i32 = (0.0 - (r.eye.y + z * dy)).floor().to_i32() & 63
-        let c: u8 = g.flats[base + (v * 64 + u).to_u64()]
-        fb[y * W + x] = g.shade[shade_row(r.fixed, light, z) + c.to_u64()]
-        r.depth[y * W + x] = z.to_f32()
+}
+
+/// Where `v` falls in a picture that repeats every `size` units, as a fraction of 2^32, so that
+/// stepping past the edge wraps by itself.
+@inline
+fn turn_of(v: f64, size: f64) -> u32 {
+    let t: f64 = v / size
+    ((t - t.floor()) * 4294967296.0).to_u64().to_u32()
+}
+
+/// Paints columns `x1..x2` of row `y` with a flat. The whole strip is equally far away.
+fn draw_strip(mut r: Rend, g: doom.gfx.Gfx, mut fb: [u32], p: Plane, y: u64, x1: u64, x2: u64) {
+    let z: f64 = std.f64.max((p.height - r.eye.z).abs() * r.slope[y], 0.01)
+    let side: f64 = (x1.to_f64() + 0.5 - CX) / FOCAL
+    let u: u32 = turn_of(r.eye.x + z * (r.cos + side * r.sin), 64.0)
+    let v: u32 = turn_of(0.0 - (r.eye.y + z * (r.sin - side * r.cos)), 64.0)
+    let du: u32 = turn_of(z * r.sin / FOCAL, 64.0)
+    let dv: u32 = turn_of(z * r.cos / FOCAL, 64.0)
+    let base: u64 = g.flat_now[p.pic] * 4096
+    let tile: view [u8] = g.flats[base..base + 4096]
+    let row: u64 = shade_row(r.fixed, p.light, z)
+    let shade: view [u32] = g.shade[row..row + 256]
+    for at in y * W + x1..y * W + x2 {
+        fb[at] = shade[tile[(((v >> 20u32) & 4032) | (u >> 26u32)).to_u64()].to_u64()]
+        u = u.wrapping_add(du)
+        v = v.wrapping_add(dv)
     }
+    let zf: f32 = z.to_f32()
+    for at in y * W + x1..y * W + x2 { r.depth[at] = zf }
+}
+
+/// Moves a plane on to column `x`: paints the strips of rows it has left and starts those it enters.
+/// `half` picks the ceiling's or the floor's half of `began`.
+fn sweep(mut r: Rend, g: doom.gfx.Gfx, mut fb: [u32], p: Plane, half: u64, x: u64, was: Rows, now0: Rows) {
+    let now: Rows = if now0.top < now0.bot { now0 } else { Rows { top: was.bot, bot: was.bot } }
+    let old: Rows = if was.top < was.bot { was } else { Rows { top: now.bot, bot: now.bot } }
+    for y in old.top..std.num.min(old.bot, now.top) { draw_strip(mut r, g, mut fb, p, y.to_u64(), r.began[half + y.to_u64()], x) }
+    for y in std.num.max(old.top, now.bot)..old.bot { draw_strip(mut r, g, mut fb, p, y.to_u64(), r.began[half + y.to_u64()], x) }
+    for y in now.top..std.num.min(now.bot, old.top) { r.began[half + y.to_u64()] = x }
+    for y in std.num.max(now.top, old.bot)..now.bot { r.began[half + y.to_u64()] = x }
 }
 
 /// Paints rows `y1..y2` with texture `id`, whose top edge sits at height `anchor`.
@@ -133,11 +172,16 @@ fn draw_wall(mut r: Rend, g: doom.gfx.Gfx, mut fb: [u32], x: u64, y1: i32, y2: i
     }
     let h: u64 = g.tex[id].h
     let col: u64 = wrap(u, g.tex[id].w) * h
-    for y in y1.to_u64()..y2.to_u64() {
-        let c: u16 = g.tex[id].pix[col + wrap(v, h)]
-        fb[y * W + x] = g.shade[shade + (c & 0xff).to_u64()]
-        r.depth[y * W + x] = zf
-        v += step
+    let strip: view [u16] = g.tex[id].pix[col..col + h]
+    let tones: view [u32] = g.shade[shade..shade + 256]
+    let at: u64 = y1.to_u64() * W + x
+    let t: u32 = turn_of(v, h.to_f64())
+    let dt: u32 = turn_of(step, h.to_f64())
+    for y in y1..y2 {
+        fb[at] = tones[(strip[(t.to_u64() * h) >> 32u64] & 0xff).to_u64()]
+        r.depth[at] = zf
+        at += W
+        t = t.wrapping_add(dt)
     }
 }
 
@@ -204,34 +248,52 @@ fn draw_seg(mut r: Rend, m: doom.level.Level, g: doom.gfx.Gfx, mut fb: [u32], si
         r.masked.push(Masked { seg: si, x1: x1.to_u64(), x2: x2.to_u64(), iz0: iz0, diz: diz, uz0: uz0, duz: duz })
     }
 
+    let roof: Plane = Plane { height: f.ceil, pic: f.ceil_pic, light: f.light, sky: f.ceil_pic == g.sky_flat }
+    let ground: Plane = Plane { height: f.floor, pic: f.floor_pic, light: f.light, sky: f.floor_pic == g.sky_flat }
+    let roof_was: Rows = NO_ROWS
+    let ground_was: Rows = NO_ROWS
     for x in x1.to_u64()..x2.to_u64() {
         let lo: i32 = r.top[x]
         let hi: i32 = r.bot[x]
-        if lo >= hi { continue }
+        if lo >= hi {
+            sweep(mut r, g, mut fb, roof, 0, x, roof_was, NO_ROWS)
+            sweep(mut r, g, mut fb, ground, VIEW, x, ground_was, NO_ROWS)
+            roof_was = NO_ROWS
+            ground_was = NO_ROWS
+            continue
+        }
         let iz: f64 = iz0 + diz * x.to_f64()
         let u: f64 = (uz0 + duz * x.to_f64()) / iz
         let scale: f64 = FOCAL * iz
         let ceil_y: i32 = edge(CY - (f.ceil - r.eye.z) * scale, lo, hi)
         let floor_y: i32 = edge(CY - (f.floor - r.eye.z) * scale, ceil_y, hi)
+        let up_y: i32 = if solid { floor_y } else { edge(CY - (b.ceil - r.eye.z) * scale, ceil_y, floor_y) }
+        let low_y: i32 = if solid { floor_y } else { edge(CY - (b.floor - r.eye.z) * scale, up_y, floor_y) }
+
+        // Open sky runs straight through a change of ceiling height.
+        let roof_now: Rows = Rows { top: lo, bot: if both_sky { up_y } else { ceil_y } }
+        if roof.sky {
+            draw_sky(mut r, g, m.sky, mut fb, x, roof_now)
+        } else {
+            sweep(mut r, g, mut fb, roof, 0, x, roof_was, roof_now)
+            roof_was = roof_now
+        }
+        let ground_now: Rows = Rows { top: floor_y, bot: hi }
+        if ground.sky {
+            draw_sky(mut r, g, m.sky, mut fb, x, ground_now)
+        } else {
+            sweep(mut r, g, mut fb, ground, VIEW, x, ground_was, ground_now)
+            ground_was = ground_now
+        }
+
         if solid {
-            draw_flat(mut r, g, m.sky, mut fb, x, lo, ceil_y, f.ceil, f.ceil_pic, f.light)
             draw_wall(mut r, g, mut fb, x, ceil_y, floor_y, sd.mid, u, mid_anchor, iz, light)
-            draw_flat(mut r, g, m.sky, mut fb, x, floor_y, hi, f.floor, f.floor_pic, f.light)
             r.top[x] = hi
             r.open -= 1
             continue
         }
-        let up_y: i32 = edge(CY - (b.ceil - r.eye.z) * scale, ceil_y, floor_y)
-        let low_y: i32 = edge(CY - (b.floor - r.eye.z) * scale, up_y, floor_y)
-        if both_sky {
-            // Open sky runs straight through a change of ceiling height.
-            draw_flat(mut r, g, m.sky, mut fb, x, lo, up_y, f.ceil, f.ceil_pic, f.light)
-        } else {
-            draw_flat(mut r, g, m.sky, mut fb, x, lo, ceil_y, f.ceil, f.ceil_pic, f.light)
-            draw_wall(mut r, g, mut fb, x, ceil_y, up_y, sd.upper, u, up_anchor, iz, light)
-        }
+        if !both_sky { draw_wall(mut r, g, mut fb, x, ceil_y, up_y, sd.upper, u, up_anchor, iz, light) }
         draw_wall(mut r, g, mut fb, x, low_y, floor_y, sd.lower, u, low_anchor, iz, light)
-        draw_flat(mut r, g, m.sky, mut fb, x, floor_y, hi, f.floor, f.floor_pic, f.light)
         r.top[x] = up_y
         r.bot[x] = low_y
         if up_y >= low_y || b.ceil <= b.floor {
@@ -239,6 +301,8 @@ fn draw_seg(mut r: Rend, m: doom.level.Level, g: doom.gfx.Gfx, mut fb: [u32], si
             r.open -= 1
         }
     }
+    sweep(mut r, g, mut fb, roof, 0, x2.to_u64(), roof_was, NO_ROWS)
+    sweep(mut r, g, mut fb, ground, VIEW, x2.to_u64(), ground_was, NO_ROWS)
 }
 
 /// False when a box is behind the eye, off screen, or behind columns that are all closed.
@@ -389,11 +453,14 @@ pub fn frame(mut r: Rend, m: doom.level.Level, g: doom.gfx.Gfx, mut fb: [u32], a
         r.top[x] = 0
         r.bot[x] = VIEW.to_i32()
     }
-    for i in 0..(W * VIEW) {
-        fb[i] = 0xff00_0000u32
-        r.depth[i] = 1000000.0f32
-    }
     walk(mut r, m, g, mut fb, if m.nodes.len() == 0 { 0x8000 } else { m.nodes.len() - 1 })
+    // Rows still open looked out of the map: nothing else has painted them.
+    for x in 0..W {
+        for y in r.top[x]..r.bot[x] {
+            fb[y.to_u64() * W + x] = 0xff00_0000u32
+            r.depth[y.to_u64() * W + x] = 1000000.0f32
+        }
+    }
     for i in 0..r.masked.len() {
         let k: Masked = r.masked[i]
         draw_masked(mut r, m, g, mut fb, k)
