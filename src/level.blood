@@ -1,0 +1,252 @@
+/// One map: geometry, sectors and things.
+namespace doom.level
+
+/// "No side" / "no sector".
+pub const NONE: u64 = 0xffff
+
+@derive(Copy)
+pub struct Vertex { x: f64, y: f64 }
+
+@derive(Copy)
+pub struct Line {
+    x1: f64
+    y1: f64
+    dx: f64
+    dy: f64
+    flags: u32
+    special: u32
+    tag: u32
+    /// Side indices; `NONE` when missing.
+    front: u64
+    back: u64
+    /// Sectors on each side; `NONE` when missing.
+    fs: u64
+    bs: u64
+}
+
+@derive(Copy)
+pub struct Side { xoff: f64, yoff: f64, upper: u64, lower: u64, mid: u64, sector: u64 }
+
+@derive(Copy)
+pub struct Sector {
+    floor: f64
+    ceil: f64
+    floor_pic: u64
+    ceil_pic: u64
+    light: i32
+    special: u32
+    tag: u32
+    /// The light from the map and the darkest neighbour, for blinking.
+    light_max: i32
+    light_min: i32
+    /// A door, lift or floor is moving it.
+    busy: bool
+}
+
+@derive(Copy)
+pub struct Seg { x1: f64, y1: f64, x2: f64, y2: f64, off: f64, line: u64, side: u64, fs: u64, bs: u64 }
+
+@derive(Copy)
+pub struct Leaf { first: u64, count: u64, sector: u64 }
+
+@derive(Copy)
+pub struct Bounds { top: f64, bottom: f64, left: f64, right: f64 }
+
+@derive(Copy)
+pub struct Node { x: f64, y: f64, dx: f64, dy: f64, rb: Bounds, lb: Bounds, right: u64, left: u64 }
+
+@derive(Copy)
+pub struct Thing { x: f64, y: f64, angle: f64, kind: doom.things.Kind, sector: u64 }
+
+pub struct Level {
+    lines: Vec<Line>
+    sides: Vec<Side>
+    sectors: Vec<Sector>
+    segs: Vec<Seg>
+    leaves: Vec<Leaf>
+    nodes: Vec<Node>
+    things: Vec<Thing>
+    exits: Vec<Thing>
+    sky: u64
+    start_x: f64
+    start_y: f64
+    start_angle: f64
+}
+
+pub fn empty() -> Level {
+    Level {
+        lines: [], sides: [], sectors: [], segs: [], leaves: [], nodes: [], things: [], exits: [],
+        sky: 0, start_x: 0.0, start_y: 0.0, start_angle: 0.0,
+    }
+}
+
+fn short(d: [u8], at: u64) -> f64 { doom.wad.i16_at(d, at).to_f64() }
+
+fn bounds(d: [u8], at: u64) -> Bounds {
+    Bounds { top: short(d, at), bottom: short(d, at + 2), left: short(d, at + 4), right: short(d, at + 6) }
+}
+
+fn radians(degrees: f64) -> f64 { degrees * std.f64.PI / 180.0 }
+
+/// True when the point is on the right (front) of the line through (x, y).
+pub fn on_right(px: f64, py: f64, x: f64, y: f64, dx: f64, dy: f64) -> bool {
+    (px - x) * dy - (py - y) * dx > 0.0
+}
+
+pub fn Level.sector_at(m: Level, x: f64, y: f64) -> u64 {
+    if m.nodes.len() == 0 { return m.leaves[0].sector }
+    let n: u64 = m.nodes.len() - 1
+    while n & 0x8000 == 0 {
+        let k: Node = m.nodes[n]
+        n = if on_right(x, y, k.x, k.y, k.dx, k.dy) { k.right } else { k.left }
+    }
+    m.leaves[n & 0x7fff].sector
+}
+
+/// Loads episode `e` map `n`, or `.None` when the WAD doesn't have it.
+pub fn load(w: doom.wad.Wad, mut g: doom.gfx.Gfx, e: u64, n: u64) -> Option<Level> {
+    let marker: u64 = w.find(69u64 | ((48 + e) << 8u64) | (77u64 << 16u64) | ((48 + n) << 24u64))
+    if marker == doom.wad.NONE { return .None }
+    let d: [u8] = w.data
+    let m = empty()
+
+    let l = w.lumps[marker + 8]
+    for i in 0..(l.size / 26) {
+        let at: u64 = l.pos + i * 26
+        m.sectors.push(Sector {
+            floor: short(d, at)
+            ceil: short(d, at + 2)
+            floor_pic: g.flat(doom.wad.name_at(d, at + 4))
+            ceil_pic: g.flat(doom.wad.name_at(d, at + 12))
+            light: doom.wad.i16_at(d, at + 20)
+            special: doom.wad.u16_at(d, at + 22)
+            tag: doom.wad.u16_at(d, at + 24)
+            light_max: doom.wad.i16_at(d, at + 20)
+            light_min: doom.wad.i16_at(d, at + 20)
+            busy: false
+        })
+    }
+
+    l = w.lumps[marker + 3]
+    for i in 0..(l.size / 30) {
+        let at: u64 = l.pos + i * 30
+        let s = Side {
+            xoff: short(d, at)
+            yoff: short(d, at + 2)
+            upper: g.texture(doom.wad.name_at(d, at + 4))
+            lower: g.texture(doom.wad.name_at(d, at + 12))
+            mid: g.texture(doom.wad.name_at(d, at + 20))
+            sector: doom.wad.u16_at(d, at + 28).to_u64()
+        }
+        g.want_texture(w, s.upper)
+        g.want_texture(w, s.lower)
+        g.want_texture(w, s.mid)
+        m.sides.push(s)
+    }
+    g.want_anims(w)
+
+    let vs: Vec<Vertex> = []
+    l = w.lumps[marker + 4]
+    for i in 0..(l.size / 4) {
+        vs.push(Vertex { x: short(d, l.pos + i * 4), y: short(d, l.pos + i * 4 + 2) })
+    }
+
+    l = w.lumps[marker + 2]
+    for i in 0..(l.size / 14) {
+        let at: u64 = l.pos + i * 14
+        let a: Vertex = vs[doom.wad.u16_at(d, at).to_u64()]
+        let b: Vertex = vs[doom.wad.u16_at(d, at + 2).to_u64()]
+        let front: u64 = doom.wad.u16_at(d, at + 10).to_u64()
+        let back: u64 = doom.wad.u16_at(d, at + 12).to_u64()
+        m.lines.push(Line {
+            x1: a.x, y1: a.y, dx: b.x - a.x, dy: b.y - a.y,
+            flags: doom.wad.u16_at(d, at + 4),
+            special: doom.wad.u16_at(d, at + 6),
+            tag: doom.wad.u16_at(d, at + 8),
+            front: front, back: back,
+            fs: if front == NONE { NONE } else { m.sides[front].sector },
+            bs: if back == NONE { NONE } else { m.sides[back].sector },
+        })
+    }
+
+    l = w.lumps[marker + 5]
+    for i in 0..(l.size / 12) {
+        let at: u64 = l.pos + i * 12
+        let a: Vertex = vs[doom.wad.u16_at(d, at).to_u64()]
+        let b: Vertex = vs[doom.wad.u16_at(d, at + 2).to_u64()]
+        let line: u64 = doom.wad.u16_at(d, at + 6).to_u64()
+        let flipped: bool = doom.wad.u16_at(d, at + 8) != 0
+        let ln: Line = m.lines[line]
+        m.segs.push(Seg {
+            x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+            off: short(d, at + 10),
+            line: line,
+            side: if flipped { ln.back } else { ln.front },
+            fs: if flipped { ln.bs } else { ln.fs },
+            bs: if flipped { ln.fs } else { ln.bs },
+        })
+    }
+
+    l = w.lumps[marker + 6]
+    for i in 0..(l.size / 4) {
+        let first: u64 = doom.wad.u16_at(d, l.pos + i * 4 + 2).to_u64()
+        m.leaves.push(Leaf {
+            first: first
+            count: doom.wad.u16_at(d, l.pos + i * 4).to_u64()
+            sector: m.segs[first].fs
+        })
+    }
+
+    l = w.lumps[marker + 7]
+    for i in 0..(l.size / 28) {
+        let at: u64 = l.pos + i * 28
+        m.nodes.push(Node {
+            x: short(d, at), y: short(d, at + 2), dx: short(d, at + 4), dy: short(d, at + 6),
+            rb: bounds(d, at + 8), lb: bounds(d, at + 16),
+            right: doom.wad.u16_at(d, at + 24).to_u64(),
+            left: doom.wad.u16_at(d, at + 26).to_u64(),
+        })
+    }
+
+    // Darkest neighbour, for blinking sectors.
+    for i in 0..m.lines.len() {
+        let ln: Line = m.lines[i]
+        if ln.fs == NONE || ln.bs == NONE { continue }
+        let a: i32 = m.sectors[ln.fs].light_max
+        let b: i32 = m.sectors[ln.bs].light_max
+        if b < m.sectors[ln.fs].light_min { m.sectors[ln.fs].light_min = b }
+        if a < m.sectors[ln.bs].light_min { m.sectors[ln.bs].light_min = a }
+    }
+
+    l = w.lumps[marker + 1]
+    for i in 0..(l.size / 10) {
+        let at: u64 = l.pos + i * 10
+        let x: f64 = short(d, at)
+        let y: f64 = short(d, at + 2)
+        let angle: f64 = radians(short(d, at + 4))
+        let what: i32 = doom.wad.i16_at(d, at + 6)
+        let flags: u32 = doom.wad.u16_at(d, at + 8)
+        if what == 1 {
+            m.start_x = x
+            m.start_y = y
+            m.start_angle = angle
+        } else if what == 14 {
+            let none = doom.things.Kind { sprite: 0, frame: 0, count: 1, radius: 0.0, hang: 0.0, bright: false }
+            m.exits.push(Thing { x: x, y: y, angle: angle, kind: none, sector: m.sector_at(x, y) })
+        } else if flags & 2 != 0 && flags & 16 == 0 {
+            // Medium skill, single player.
+            if doom.things.kind(what) is .Some(k) {
+                m.things.push(Thing { x: x, y: y, angle: angle, kind: k, sector: m.sector_at(x, y) })
+                for f in k.frame..(k.frame + k.count) {
+                    for r in 1..9u64 {
+                        if g.view(k.sprite, f, r) is .Some(v) { g.want_sprite(w, v.pic) }
+                    }
+                }
+            }
+        }
+    }
+
+    m.sky = g.texture(doom.wad.name_of("SKY1") + ((e - 1) << 24u64))
+    g.want_texture(w, m.sky)
+    .Some(move m)
+}

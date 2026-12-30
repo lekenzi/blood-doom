@@ -1,0 +1,139 @@
+/// The module's exports: everything the web page can call.
+///
+/// The page owns the frame buffer and the WAD bytes; the game lives in a box behind a handle.
+namespace doom
+
+const TIC: f64 = 1.0 / 35.0
+
+pub struct Game {
+    wad: doom.wad.Wad
+    gfx: doom.gfx.Gfx
+    level: doom.level.Level
+    world: doom.play.World
+    rend: doom.render.Rend
+    /// Time not yet turned into tics, and the eye before the last tic to blend from.
+    spare: f64
+    last: doom.render.Eye
+    ready: bool
+}
+
+fn eye_of(w: doom.play.World) -> doom.render.Eye {
+    doom.render.Eye { x: w.p.x, y: w.p.y, z: w.eye_z(), angle: w.p.angle }
+}
+
+fn enter(mut g: Game, episode: u64, map: u64) -> bool {
+    let .Some(m) = doom.level.load(g.wad, mut g.gfx, episode, map) else { return false }
+    g.level = move m
+    g.world = doom.play.World.new(g.level)
+    g.last = eye_of(g.world)
+    g.spare = 0.0
+    g.ready = true
+    true
+}
+
+fn advance(mut g: Game, mut fb: [u32], keys: u32, turn: f64, dt: f64) -> u32 {
+    if !g.ready { return 0 }
+    g.world.p.angle += turn
+    // After a long pause (a hidden tab), don't replay all of it.
+    g.spare += std.f64.min(dt, 0.25)
+    while g.spare >= TIC && g.world.exit == 0 {
+        g.spare -= TIC
+        g.last = eye_of(g.world)
+        doom.play.step(mut g.world, mut g.level, mut g.gfx, g.wad, keys)
+    }
+    let now: doom.render.Eye = eye_of(g.world)
+    let k: f64 = std.f64.min(g.spare / TIC, 1.0)
+    let eye: doom.render.Eye = now
+    // Don't glide across the map after a teleport.
+    if std.f64.hypot(now.x - g.last.x, now.y - g.last.y) < 64.0 {
+        eye.x = std.f64.lerp(g.last.x, now.x, k)
+        eye.y = std.f64.lerp(g.last.y, now.y, k)
+        eye.z = std.f64.lerp(g.last.z, now.z, k)
+    }
+    doom.render.frame(mut g.rend, g.level, g.gfx, mut fb, eye, g.world.tic)
+    g.world.exit
+}
+
+/// Opens a WAD. Returns the game's handle, or 0 if the bytes aren't a WAD.
+@export("doom_new")
+pub fn doom_new(data: [u8]) -> u64 {
+    let .Some(w) = doom.wad.open(data) else { return 0 }
+    let gfx = doom.gfx.load(w)
+    let level = doom.level.empty()
+    level.sectors.push(doom.level.Sector {
+        floor: 0.0, ceil: 128.0, floor_pic: 0, ceil_pic: 0, light: 0, special: 0, tag: 0,
+        light_max: 0, light_min: 0, busy: false,
+    })
+    level.leaves.push(doom.level.Leaf { first: 0, count: 0, sector: 0 })
+    let world = doom.play.World.new(level)
+    std.hot.box_new(Game {
+        wad: move w
+        gfx: move gfx
+        level: move level
+        world: move world
+        rend: doom.render.Rend.new()
+        spare: 0.0
+        last: doom.render.Eye { x: 0.0, y: 0.0, z: 0.0, angle: 0.0 }
+        ready: false
+    })
+}
+
+/// Loads a map and puts the player at its start. Returns 0 if the WAD doesn't have it.
+@export("doom_map")
+pub fn doom_map(h: u64, episode: u32, map: u32) -> u32 {
+    std.hot.with_box_mut<Game, u32>(h) { mut g =>
+        if enter(mut g, episode.to_u64(), map.to_u64()) { 1 } else { 0 }
+    }
+}
+
+/// Runs `dt` seconds and paints a 640x400 RGBA frame. Returns 1 or 2 once the player exits.
+@export("doom_frame")
+pub fn doom_frame(h: u64, mut fb: [u32], keys: u32, turn: f64, dt: f64) -> u32 {
+    // Out of the box and back: a closure may not write to the caller's buffer.
+    let g: Game = std.hot.box_take<Game>(h)
+    let out: u32 = advance(mut g, mut fb, keys, turn, dt)
+    std.hot.box_put<Game>(h, move g)
+    out
+}
+
+/// Player state for tests: 0 x, 1 y, 2 z, 3 angle, 4 floor, 5 sectors moving.
+@export("doom_peek")
+pub fn doom_peek(h: u64, what: u32) -> f64 {
+    std.hot.with_box<Game, f64>(h) { g =>
+        match what {
+            0 => g.world.p.x,
+            1 => g.world.p.y,
+            2 => g.world.p.z,
+            3 => g.world.p.angle,
+            4 => g.world.p.floor,
+            _ => g.world.movers.len().to_f64(),
+        }
+    }
+}
+
+/// Places the player, for tests.
+@export("doom_place")
+pub fn doom_place(h: u64, x: f64, y: f64, angle: f64) {
+    std.hot.with_box_mut<Game, ()>(h) { mut g =>
+        g.level.start_x = x
+        g.level.start_y = y
+        g.level.start_angle = angle
+        g.world = doom.play.World.new(g.level)
+        g.last = eye_of(g.world)
+    }
+}
+
+/// Keeps the exports in the module; the page never calls it.
+@export("doom_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x424c_4431 {
+        let d: [u8; 1] = [0u8]
+        let f: [u32; 1] = [0u32]
+        let h = doom_new(d)
+        let _ = doom_map(h, 1, 1)
+        let _ = doom_frame(h, mut f, 0, 0.0, 0.0)
+        let _ = doom_peek(h, 0)
+        doom_place(h, 0.0, 0.0, 0.0)
+    }
+    0x424c_4431
+}

@@ -1,0 +1,265 @@
+/// Palette, flats, wall textures and sprites, decoded from the WAD.
+namespace doom.gfx
+
+/// A pixel value past the palette marks a hole.
+pub const HOLE: u16 = 256
+
+/// Column-major palette indices. `pix` stays empty until the picture is needed.
+pub struct Pic {
+    name: u64
+    w: u64
+    h: u64
+    left: i32
+    top: i32
+    pix: Vec<u16>
+}
+
+@derive(Copy)
+pub struct Piece { x: i32, y: i32, lump: u64 }
+
+@derive(Copy)
+pub struct Anim { first: u64, count: u64 }
+
+/// One sprite view: which picture, and whether it's mirrored.
+@derive(Copy)
+pub struct View { pic: u64, flip: bool }
+
+pub struct Gfx {
+    /// 32 light levels of 256 RGBA colours.
+    shade: Vec<u32>
+    flats: Vec<u8>
+    flat_first: u64
+    flat_count: u64
+    flat_names: Map<u64, u64>
+    flat_now: Vec<u64>
+    flat_anims: Vec<Anim>
+    tex: Vec<Pic>
+    pieces: Vec<Vec<Piece>>
+    tex_names: Map<u64, u64>
+    tex_now: Vec<u64>
+    tex_anims: Vec<Anim>
+    sprites: Vec<Pic>
+    sprite_first: u64
+    views: Map<u64, View>
+    sky_flat: u64
+}
+
+fn blit(d: [u8], at: u64, mut p: Pic, ox: i32, oy: i32) {
+    let w: u64 = doom.wad.u16_at(d, at).to_u64()
+    for x in 0..w {
+        let cx: i32 = ox + x.to_i32()
+        if cx < 0 || cx.to_u64() >= p.w { continue }
+        let base: i64 = cx.to_i64() * p.h.to_i64()
+        let q: u64 = at + doom.wad.u32_at(d, at + 8 + x * 4).to_u64()
+        while d[q] != 255u8 {
+            let top: i32 = d[q].to_i32()
+            let n: u64 = d[q + 1].to_u64()
+            for k in 0..n {
+                let y: i32 = oy + top + k.to_i32()
+                if y >= 0 && y.to_u64() < p.h {
+                    p.pix[(base + y.to_i64()).to_u64()] = d[q + 3 + k].to_u16()
+                }
+            }
+            q += n + 4
+        }
+    }
+}
+
+fn load_shades(w: doom.wad.Wad) -> Vec<u32> {
+    let pal: u64 = w.lumps[w.find(doom.wad.name_of("PLAYPAL"))].pos
+    let cmap: u64 = w.lumps[w.find(doom.wad.name_of("COLORMAP"))].pos
+    let out = Vec.with_capacity<u32>(32 * 256)
+    for i in 0..(32 * 256u64) {
+        let c: u64 = pal + w.data[cmap + i].to_u64() * 3
+        out.push(w.data[c].to_u32() | (w.data[c + 1].to_u32() << 8u32) | (w.data[c + 2].to_u32() << 16u32) | 0xff00_0000u32)
+    }
+    out
+}
+
+fn add_textures(w: doom.wad.Wad, list: str, patches: Vec<u64>, mut g: Gfx) {
+    let li: u64 = w.find(doom.wad.name_of(list))
+    if li == doom.wad.NONE { return }
+    let base: u64 = w.lumps[li].pos
+    let count: u64 = doom.wad.u32_at(w.data, base).to_u64()
+    for i in 0..count {
+        let at: u64 = base + doom.wad.u32_at(w.data, base + 4 + i * 4).to_u64()
+        let name: u64 = doom.wad.name_at(w.data, at)
+        let id: u64 = g.tex.len()
+        let n: u64 = doom.wad.u16_at(w.data, at + 20).to_u64()
+        let ps = Vec.with_capacity<Piece>(n)
+        for k in 0..n {
+            let q: u64 = at + 22 + k * 10
+            ps.push(Piece {
+                x: doom.wad.i16_at(w.data, q)
+                y: doom.wad.i16_at(w.data, q + 2)
+                lump: patches[doom.wad.u16_at(w.data, q + 4).to_u64()]
+            })
+        }
+        g.tex.push(Pic {
+            name: name
+            w: doom.wad.u16_at(w.data, at + 12).to_u64()
+            h: doom.wad.u16_at(w.data, at + 14).to_u64()
+            left: 0
+            top: 0
+            pix: []
+        })
+        g.pieces.push(move ps)
+        g.tex_now.push(id)
+        if !g.tex_names.contains(name) { g.tex_names.insert(name, id) }
+    }
+}
+
+fn view_key(prefix: u64, frame: u64, rot: u64) -> u64 {
+    (prefix & 0xffff_ffff) | (frame << 32u64) | (rot << 40u64)
+}
+
+fn add_flat_anim(mut g: Gfx, a: str, b: str) {
+    let x: u64 = g.flat_names.lookup(doom.wad.name_of(a)) ?? 0
+    let y: u64 = g.flat_names.lookup(doom.wad.name_of(b)) ?? 0
+    if y > x && x > 0 { g.flat_anims.push(Anim { first: x, count: y - x + 1 }) }
+}
+
+fn add_tex_anim(mut g: Gfx, a: str, b: str) {
+    let x: u64 = g.tex_names.lookup(doom.wad.name_of(a)) ?? 0
+    let y: u64 = g.tex_names.lookup(doom.wad.name_of(b)) ?? 0
+    if y > x && x > 0 { g.tex_anims.push(Anim { first: x, count: y - x + 1 }) }
+}
+
+pub fn load(w: doom.wad.Wad) -> Gfx {
+    let ff: u64 = w.find(doom.wad.name_of("F_START")) + 1
+    let fe: u64 = w.find(doom.wad.name_of("F_END"))
+    let g = Gfx {
+        shade: load_shades(w)
+        flats: Vec.with_capacity<u8>((fe - ff) * 4096)
+        flat_first: ff
+        flat_count: fe - ff
+        flat_names: Map.new<u64, u64>()
+        flat_now: []
+        flat_anims: []
+        tex: []
+        pieces: []
+        tex_names: Map.new<u64, u64>()
+        tex_now: []
+        tex_anims: []
+        sprites: []
+        sprite_first: w.find(doom.wad.name_of("S_START")) + 1
+        views: Map.new<u64, View>()
+        sky_flat: 0
+    }
+    for i in ff..fe {
+        let l = w.lumps[i]
+        g.flat_names.insert(l.name, i - ff)
+        g.flat_now.push(i - ff)
+        for k in 0..4096u64 {
+            g.flats.push(if l.size >= 4096 { w.data[l.pos + k] } else { 0u8 })
+        }
+    }
+    g.sky_flat = g.flat_names.lookup(doom.wad.name_of("F_SKY1")) ?? 0
+
+    // Texture 0 means "no texture".
+    g.tex.push(Pic { name: 0, w: 1, h: 1, left: 0, top: 0, pix: [] })
+    g.pieces.push([])
+    g.tex_now.push(0)
+    let pn: u64 = w.lumps[w.find(doom.wad.name_of("PNAMES"))].pos
+    let patches: Vec<u64> = []
+    for i in 0..doom.wad.u32_at(w.data, pn).to_u64() {
+        patches.push(w.find(doom.wad.name_at(w.data, pn + 4 + i * 8)))
+    }
+    add_textures(w, "TEXTURE1", patches, mut g)
+    add_textures(w, "TEXTURE2", patches, mut g)
+
+    // Sprite lumps are PPPPFR or PPPPFRFR; the second pair is the mirrored view.
+    for i in g.sprite_first..w.find(doom.wad.name_of("S_END")) {
+        let n: u64 = w.lumps[i].name
+        let id: u64 = g.sprites.len()
+        g.sprites.push(Pic { name: n, w: 0, h: 0, left: 0, top: 0, pix: [] })
+        let f: u64 = doom.wad.name_byte(n, 4)
+        let r: u64 = doom.wad.name_byte(n, 5)
+        if f >= 65 && r >= 48 { g.views.insert(view_key(n, f - 65, r - 48), View { pic: id, flip: false }) }
+        let f2: u64 = doom.wad.name_byte(n, 6)
+        let r2: u64 = doom.wad.name_byte(n, 7)
+        if f2 >= 65 && r2 >= 48 { g.views.insert(view_key(n, f2 - 65, r2 - 48), View { pic: id, flip: true }) }
+    }
+
+    add_flat_anim(mut g, "NUKAGE1", "NUKAGE3")
+    add_flat_anim(mut g, "FWATER1", "FWATER4")
+    add_flat_anim(mut g, "SWATER1", "SWATER4")
+    add_flat_anim(mut g, "LAVA1", "LAVA4")
+    add_flat_anim(mut g, "BLOOD1", "BLOOD3")
+    add_flat_anim(mut g, "RROCK05", "RROCK08")
+    add_flat_anim(mut g, "SLIME01", "SLIME04")
+    add_flat_anim(mut g, "SLIME05", "SLIME08")
+    add_flat_anim(mut g, "SLIME09", "SLIME12")
+    add_tex_anim(mut g, "BLODGR1", "BLODGR4")
+    add_tex_anim(mut g, "SLADRIP1", "SLADRIP3")
+    add_tex_anim(mut g, "BLODRIP1", "BLODRIP4")
+    add_tex_anim(mut g, "FIREWALA", "FIREWALL")
+    add_tex_anim(mut g, "GSTFONT1", "GSTFONT3")
+    add_tex_anim(mut g, "FIRELAV3", "FIRELAVA")
+    add_tex_anim(mut g, "FIREMAG1", "FIREMAG3")
+    add_tex_anim(mut g, "FIREBLU1", "FIREBLU2")
+    add_tex_anim(mut g, "ROCKRED1", "ROCKRED3")
+    add_tex_anim(mut g, "BFALL1", "BFALL4")
+    add_tex_anim(mut g, "SFALL1", "SFALL4")
+    add_tex_anim(mut g, "WFALL1", "WFALL4")
+    add_tex_anim(mut g, "DBRAIN1", "DBRAIN4")
+    g
+}
+
+pub fn Gfx.texture(g: Gfx, name: u64) -> u64 { g.tex_names.lookup(name) ?? 0 }
+
+pub fn Gfx.flat(g: Gfx, name: u64) -> u64 { g.flat_names.lookup(name) ?? 0 }
+
+/// Composes texture `id` from its patches if it hasn't been yet.
+pub fn Gfx.want_texture(mut g: Gfx, w: doom.wad.Wad, id: u64) {
+    if id == 0 || g.tex[id].pix.len() > 0 { return }
+    g.tex[id].pix = Vec.filled<u16>(g.tex[id].w * g.tex[id].h, HOLE)
+    for k in 0..g.pieces[id].len() {
+        let p: Piece = g.pieces[id][k]
+        if p.lump != doom.wad.NONE {
+            blit(w.data, w.lumps[p.lump].pos, mut g.tex[id], p.x, p.y)
+        }
+    }
+}
+
+/// Composes every frame of each animation that has a frame in use.
+pub fn Gfx.want_anims(mut g: Gfx, w: doom.wad.Wad) {
+    for i in 0..g.tex_anims.len() {
+        let a: Anim = g.tex_anims[i]
+        let used: bool = false
+        for k in 0..a.count { if g.tex[a.first + k].pix.len() > 0 { used = true } }
+        if used { for k in 0..a.count { g.want_texture(w, a.first + k) } }
+    }
+}
+
+/// The view of a sprite frame for rotation 1..8, falling back to its all-round picture.
+pub fn Gfx.view(g: Gfx, prefix: u64, frame: u64, rot: u64) -> Option<View> {
+    if g.views.lookup(view_key(prefix, frame, rot)) is .Some(v) { return .Some(v) }
+    g.views.lookup(view_key(prefix, frame, 0))
+}
+
+pub fn Gfx.want_sprite(mut g: Gfx, w: doom.wad.Wad, id: u64) {
+    if g.sprites[id].pix.len() > 0 { return }
+    let at: u64 = w.lumps[g.sprite_first + id].pos
+    let pw: u64 = doom.wad.u16_at(w.data, at).to_u64()
+    let ph: u64 = doom.wad.u16_at(w.data, at + 2).to_u64()
+    g.sprites[id].w = pw
+    g.sprites[id].h = ph
+    g.sprites[id].left = doom.wad.i16_at(w.data, at + 4)
+    g.sprites[id].top = doom.wad.i16_at(w.data, at + 6)
+    g.sprites[id].pix = Vec.filled<u16>(pw * ph, HOLE)
+    blit(w.data, at, mut g.sprites[id], 0, 0)
+}
+
+/// Points every animated flat and texture at its frame for this tic.
+pub fn Gfx.animate(mut g: Gfx, tic: u64) {
+    let step: u64 = tic / 8
+    for i in 0..g.flat_anims.len() {
+        let a: Anim = g.flat_anims[i]
+        for k in 0..a.count { g.flat_now[a.first + k] = a.first + (k + step) % a.count }
+    }
+    for i in 0..g.tex_anims.len() {
+        let a: Anim = g.tex_anims[i]
+        for k in 0..a.count { g.tex_now[a.first + k] = a.first + (k + step) % a.count }
+    }
+}

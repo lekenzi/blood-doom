@@ -1,0 +1,87 @@
+/// WAD archive: a directory of named lumps over one byte buffer.
+namespace doom.wad
+
+@derive(Copy)
+pub struct Lump { name: u64, pos: u64, size: u64 }
+
+pub struct Wad {
+    data: Vec<u8>
+    lumps: Vec<Lump>
+    index: Map<u64, u64>
+}
+
+pub const NONE: u64 = 0xffff_ffff
+
+pub fn u16_at(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | (d[at + 1].to_u32() << 8u32)
+}
+
+pub fn i16_at(d: [u8], at: u64) -> i32 { u16_at(d, at).to_i16().to_i32() }
+
+pub fn u32_at(d: [u8], at: u64) -> u32 { u16_at(d, at) | (u16_at(d, at + 2) << 16u32) }
+
+/// Packs up to eight name bytes, upper-cased, first byte lowest.
+pub fn name_at(d: [u8], at: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8u64 {
+        let c: u64 = d[at + i].to_u64()
+        if c == 0 { return out }
+        if c >= 97 && c <= 122 { c -= 32 }
+        out = out | (c << (i * 8))
+    }
+    out
+}
+
+pub fn name_of(s: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..s.len() {
+        out = out | (s.byte(i).to_u64() << (i * 8))
+    }
+    out
+}
+
+/// Byte `i` of a packed name; 0 past its end.
+pub fn name_byte(n: u64, i: u64) -> u64 { (n >> (i * 8)) & 0xff }
+
+/// `.None` when the bytes aren't a WAD or its directory runs past the end.
+pub fn open(d: [u8]) -> Option<Wad> {
+    if d.len() < 12 { return .None }
+    if d[1] != 87u8 || d[2] != 65u8 || d[3] != 68u8 { return .None }
+    let count: u64 = u32_at(d, 4).to_u64()
+    let dir: u64 = u32_at(d, 8).to_u64()
+    if dir + count * 16 > d.len() { return .None }
+    let lumps = Vec.with_capacity<Lump>(count)
+    let index = Map.new<u64, u64>()
+    for i in 0..count {
+        let at = dir + i * 16
+        let l = Lump {
+            name: name_at(d, at + 8)
+            pos: u32_at(d, at).to_u64()
+            size: u32_at(d, at + 4).to_u64()
+        }
+        if l.pos + l.size > d.len() { return .None }
+        lumps.push(l)
+        index.insert(l.name, i)
+    }
+    .Some(Wad { data: d.to_vec(), lumps: move lumps, index: move index })
+}
+
+/// Index of the last lump with this name, or `NONE`.
+pub fn Wad.find(w: Wad, name: u64) -> u64 { w.index.lookup(name) ?? NONE }
+
+test "names pack upper-cased and stop at NUL" {
+    let raw: [u8; 8] = [101u8, 49u8, 109u8, 49u8, 0u8, 65u8, 0u8, 0u8]
+    assert name_at(raw, 0) == name_of("E1M1")
+    assert name_byte(name_of("SW1"), 2) == 49
+}
+
+test "signed shorts sign-extend" {
+    let raw: [u8; 2] = [0xfeu8, 0xffu8]
+    assert i16_at(raw, 0) == -2
+    assert u16_at(raw, 0) == 65534
+}
+
+test "rubbish is not a WAD" {
+    let raw: [u8; 12] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert open(raw).is_none()
+}

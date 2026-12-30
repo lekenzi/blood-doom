@@ -1,0 +1,33 @@
+:root { color-scheme: dark; --ink: #e9e2d6; --dim: #a89f90; --rust: #c8502d; --line: #4a4038; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: #0d0b0a; color: var(--ink); }
+body { font: 16px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; overflow: hidden; }
+#stage { position: relative; height: 100dvh; display: grid; place-items: center; }
+/* Doom's pixels are taller than they are wide: 640x400 is shown at 4:3. */
+#screen { width: min(100vw, 133.333dvh); aspect-ratio: 4 / 3; image-rendering: pixelated; outline: none; touch-action: none; background: #000; }
+#menu { position: absolute; inset: 0; margin: auto; width: min(34rem, calc(100vw - 2rem)); height: fit-content; max-height: calc(100dvh - 2rem); overflow: auto;
+  padding: 1.5rem; background: rgb(13 11 10 / .92); border: 1px solid var(--line); }
+#menu[hidden] { display: none; }
+h1 { margin: 0 0 .5rem; font-size: 1.5rem; line-height: 1.2; }
+p { margin: 0 0 1rem; }
+a { color: inherit; text-underline-offset: .2em; }
+.row { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; }
+select, button { font: inherit; color: inherit; min-height: 2.75rem; padding: 0 1rem; background: #1d1815; border: 1px solid var(--line); border-radius: 0; }
+#play { flex: 1; min-width: 9rem; background: var(--rust); border-color: var(--rust); color: #fff; font-weight: 700; cursor: pointer; }
+#play:hover:enabled { background: #b04424; }
+#play:disabled { background: #1d1815; border-color: var(--line); color: var(--dim); cursor: default; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+#screen:focus-visible { outline: none; }
+progress { display: block; width: 100%; height: 4px; margin: .75rem 0 0; accent-color: var(--rust); }
+progress[hidden] { display: none; }
+dl { margin: 1.25rem 0; font-size: .875rem; }
+dl div { display: flex; justify-content: space-between; gap: 1rem; padding: .3rem 0; border-top: 1px solid var(--line); }
+dt { color: var(--dim); }
+dd { margin: 0; text-align: right; }
+.fine { margin: 0; font-size: .8125rem; color: var(--dim); }
+#note { position: absolute; top: 1rem; left: 50%; translate: -50% 0; margin: 0; padding: .25rem .75rem; background: rgb(13 11 10 / .8); }
+#use { position: absolute; right: 1.25rem; bottom: 1.25rem; min-width: 5rem; min-height: 5rem; background: rgb(29 24 21 / .75); touch-action: none; }
+#back { position: absolute; left: 1.25rem; top: 1.25rem; background: rgb(29 24 21 / .75); }
+#note[hidden], #use[hidden], #back[hidden] { display: none; }
+.touch { display: none; }
+@media (pointer: coarse) { .touch { display: block; } .keys { display: none; } }

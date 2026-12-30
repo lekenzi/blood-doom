@@ -1,0 +1,641 @@
+/// The player and the moving parts of a map, stepped at Doom's 35 tics a second.
+namespace doom.play
+
+pub const FORWARD: u32 = 1
+pub const BACK: u32 = 2
+pub const LEFT: u32 = 4
+pub const RIGHT: u32 = 8
+pub const RUN: u32 = 16
+pub const USE: u32 = 32
+
+const RADIUS: f64 = 16.0
+const HEIGHT: f64 = 56.0
+const STEP: f64 = 24.0
+const EYES: f64 = 41.0
+const REACH: f64 = 64.0
+const FRICTION: f64 = 0.90625
+
+@derive(Copy, Eq)
+pub enum Motion { Door, Lift, Floor }
+
+/// A sector on the move. `dir` is 1 up, -1 down, 0 waiting.
+@derive(Copy)
+pub struct Mover {
+    sector: u64
+    motion: Motion
+    dir: i32
+    speed: f64
+    low: f64
+    high: f64
+    /// Tics to wait before going back; 0 means stay.
+    wait: u64
+    timer: u64
+    done: bool
+}
+
+/// Where the player would stand at a spot, and the wall in the way if there is one.
+@derive(Copy)
+struct Spot { ok: bool, floor: f64, ceil: f64, line: u64 }
+
+pub struct Player {
+    x: f64
+    y: f64
+    z: f64
+    angle: f64
+    mx: f64
+    my: f64
+    mz: f64
+    floor: f64
+    ceil: f64
+    /// Eye height above the feet; dips and recovers on steps.
+    eyes: f64
+    eyes_speed: f64
+    bob: f64
+    used: bool
+}
+
+pub struct World {
+    p: Player
+    movers: Vec<Mover>
+    tic: u64
+    /// The player hit an exit: 1 normal, 2 secret.
+    exit: u32
+    rng: u32
+}
+
+pub fn World.new(m: doom.level.Level) -> World {
+    let w = World {
+        p: Player {
+            x: m.start_x, y: m.start_y, z: 0.0, angle: m.start_angle, mx: 0.0, my: 0.0, mz: 0.0,
+            floor: 0.0, ceil: 0.0, eyes: EYES, eyes_speed: 0.0, bob: 0.0, used: false,
+        }
+        movers: []
+        tic: 0
+        exit: 0
+        rng: 0x2545_f491u32
+    }
+    let s: Spot = spot(m, w.p.x, w.p.y)
+    w.p.floor = s.floor
+    w.p.ceil = s.ceil
+    w.p.z = s.floor
+    w
+}
+
+/// The height of the eyes, with walking bob.
+pub fn World.eye_z(w: World) -> f64 {
+    let z: f64 = w.p.z + w.p.eyes + w.p.bob
+    std.f64.max(std.f64.min(z, w.p.ceil - 4.0), w.p.z + 4.0)
+}
+
+/// Do the line and the player's box at (x, y) overlap?
+fn touches(l: doom.level.Line, x: f64, y: f64) -> bool {
+    let x2: f64 = l.x1 + l.dx
+    let y2: f64 = l.y1 + l.dy
+    if std.f64.max(l.x1, x2) <= x - RADIUS || std.f64.min(l.x1, x2) >= x + RADIUS { return false }
+    if std.f64.max(l.y1, y2) <= y - RADIUS || std.f64.min(l.y1, y2) >= y + RADIUS { return false }
+    // The box straddles the line when its reach along the normal covers the centre's distance.
+    let far: f64 = ((x - l.x1) * l.dy - (y - l.y1) * l.dx).abs()
+    far < RADIUS * (l.dx.abs() + l.dy.abs())
+}
+
+fn spot(m: doom.level.Level, x: f64, y: f64) -> Spot {
+    let sec: doom.level.Sector = m.sectors[m.sector_at(x, y)]
+    let s = Spot { ok: true, floor: sec.floor, ceil: sec.ceil, line: doom.wad.NONE }
+    for i in 0..m.lines.len() {
+        let l: doom.level.Line = m.lines[i]
+        if !touches(l, x, y) { continue }
+        if l.bs == doom.level.NONE || l.fs == doom.level.NONE || l.flags & 1 != 0 {
+            s.ok = false
+            s.line = i
+            return s
+        }
+        let f: doom.level.Sector = m.sectors[l.fs]
+        let b: doom.level.Sector = m.sectors[l.bs]
+        let floor: f64 = std.f64.max(f.floor, b.floor)
+        let ceil: f64 = std.f64.min(f.ceil, b.ceil)
+        if floor > s.floor {
+            s.floor = floor
+            s.line = i
+        }
+        if ceil < s.ceil {
+            s.ceil = ceil
+            s.line = i
+        }
+    }
+    s
+}
+
+fn hits_thing(m: doom.level.Level, x: f64, y: f64, from_x: f64, from_y: f64) -> bool {
+    for i in 0..m.things.len() {
+        let t: doom.level.Thing = m.things[i]
+        if t.kind.radius == 0.0 { continue }
+        let reach: f64 = t.kind.radius + RADIUS
+        if (t.x - x).abs() >= reach || (t.y - y).abs() >= reach { continue }
+        // Never trap a player who starts inside something: moving away is allowed.
+        let now: f64 = std.f64.hypot(t.x - from_x, t.y - from_y)
+        if std.f64.hypot(t.x - x, t.y - y) < now { return true }
+    }
+    false
+}
+
+/// Moves to (x, y) if the player fits there.
+fn try_move(mut w: World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, x: f64, y: f64) -> Spot {
+    let s: Spot = spot(m, x, y)
+    if s.ok {
+        s.ok = s.ceil - s.floor >= HEIGHT && s.floor - w.p.z <= STEP && s.ceil - w.p.z >= HEIGHT
+    }
+    if s.ok && hits_thing(m, x, y, w.p.x, w.p.y) {
+        s.ok = false
+        s.line = doom.wad.NONE
+    }
+    if !s.ok { return s }
+    let ox: f64 = w.p.x
+    let oy: f64 = w.p.y
+    w.p.x = x
+    w.p.y = y
+    w.p.floor = s.floor
+    w.p.ceil = s.ceil
+    for i in 0..m.lines.len() {
+        let l: doom.level.Line = m.lines[i]
+        if l.special == 0 || !(touches(l, x, y) || touches(l, ox, oy)) { continue }
+        let was: bool = doom.level.on_right(ox, oy, l.x1, l.y1, l.dx, l.dy)
+        if was != doom.level.on_right(x, y, l.x1, l.y1, l.dx, l.dy) {
+            cross(mut w, mut m, mut g, wad, i, was)
+        }
+    }
+    s
+}
+
+/// Moves by (dx, dy), sliding along whatever is in the way.
+fn slide(mut w: World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, dx0: f64, dy0: f64) {
+    let dx: f64 = dx0
+    let dy: f64 = dy0
+    for _ in 0..3u64 {
+        if dx == 0.0 && dy == 0.0 { return }
+        let s: Spot = try_move(mut w, mut m, mut g, wad, w.p.x + dx, w.p.y + dy)
+        if s.ok { return }
+        if s.line == doom.wad.NONE { break }
+        let l: doom.level.Line = m.lines[s.line]
+        let len: f64 = std.f64.hypot(l.dx, l.dy)
+        let ux: f64 = l.dx / len
+        let uy: f64 = l.dy / len
+        let along: f64 = dx * ux + dy * uy
+        dx = ux * along
+        dy = uy * along
+        let speed: f64 = w.p.mx * ux + w.p.my * uy
+        w.p.mx = ux * speed
+        w.p.my = uy * speed
+    }
+    // Corners and things: try each axis alone.
+    if try_move(mut w, mut m, mut g, wad, w.p.x + dx0, w.p.y).ok {
+        w.p.my = 0.0
+        return
+    }
+    if try_move(mut w, mut m, mut g, wad, w.p.x, w.p.y + dy0).ok {
+        w.p.mx = 0.0
+        return
+    }
+    w.p.mx = 0.0
+    w.p.my = 0.0
+}
+
+// ── Sectors and their neighbours ───────────────────────────────────────────────────────────────
+
+/// The sector across line `l` from `s`, or `NONE`.
+fn across(l: doom.level.Line, s: u64) -> u64 {
+    if l.fs == doom.level.NONE || l.bs == doom.level.NONE || l.fs == l.bs { return doom.level.NONE }
+    if l.fs == s { l.bs } else if l.bs == s { l.fs } else { doom.level.NONE }
+}
+
+@derive(Copy)
+struct Around { low_floor: f64, high_floor: f64, next_floor: f64, low_ceil: f64, light: i32 }
+
+/// Heights of the sectors next to `s`. `next_floor` is the lowest one above it.
+fn around(m: doom.level.Level, s: u64) -> Around {
+    let own: doom.level.Sector = m.sectors[s]
+    let a = Around { low_floor: own.floor, high_floor: -32000.0, next_floor: 32000.0, low_ceil: 32000.0, light: 0 }
+    for i in 0..m.lines.len() {
+        let o: u64 = across(m.lines[i], s)
+        if o == doom.level.NONE { continue }
+        let n: doom.level.Sector = m.sectors[o]
+        a.low_floor = std.f64.min(a.low_floor, n.floor)
+        a.high_floor = std.f64.max(a.high_floor, n.floor)
+        a.low_ceil = std.f64.min(a.low_ceil, n.ceil)
+        if n.floor > own.floor { a.next_floor = std.f64.min(a.next_floor, n.floor) }
+        if n.light_max > a.light { a.light = n.light_max }
+    }
+    if a.high_floor == -32000.0 { a.high_floor = own.floor }
+    if a.next_floor == 32000.0 { a.next_floor = own.floor }
+    if a.low_ceil == 32000.0 { a.low_ceil = own.ceil }
+    a
+}
+
+fn start(mut w: World, mut m: doom.level.Level, s: u64, motion: Motion, dir: i32, speed: f64, low: f64, high: f64, wait: u64) {
+    if m.sectors[s].busy { return }
+    m.sectors[s].busy = true
+    w.movers.push(Mover { sector: s, motion: motion, dir: dir, speed: speed, low: low, high: high, wait: wait, timer: 0, done: false })
+}
+
+fn open_door(mut w: World, mut m: doom.level.Level, s: u64, speed: f64, wait: u64) {
+    let floor: f64 = m.sectors[s].floor
+    let high: f64 = around(m, s).low_ceil - 4.0
+    start(mut w, mut m, s, .Door, 1, speed, floor, high, wait)
+}
+
+fn close_door(mut w: World, mut m: doom.level.Level, s: u64, speed: f64) {
+    let own: doom.level.Sector = m.sectors[s]
+    start(mut w, mut m, s, .Door, -1, speed, own.floor, own.ceil, 0)
+}
+
+fn lift(mut w: World, mut m: doom.level.Level, s: u64, speed: f64) {
+    let floor: f64 = m.sectors[s].floor
+    let low: f64 = around(m, s).low_floor
+    start(mut w, mut m, s, .Lift, -1, speed, low, floor, 105)
+}
+
+fn move_floor(mut w: World, mut m: doom.level.Level, s: u64, to: f64, speed: f64) {
+    let from: f64 = m.sectors[s].floor
+    if to > from {
+        start(mut w, mut m, s, .Floor, 1, speed, from, to, 0)
+    } else if to < from {
+        start(mut w, mut m, s, .Floor, -1, speed, to, from, 0)
+    }
+}
+
+/// Raises a run of steps, each 8 higher, through sectors that share a floor texture.
+fn build_stairs(mut w: World, mut m: doom.level.Level, first: u64) {
+    let s: u64 = first
+    let pic: u64 = m.sectors[s].floor_pic
+    let height: f64 = m.sectors[s].floor + 8.0
+    move_floor(mut w, mut m, s, height, 0.25)
+    loop {
+        let next: u64 = doom.level.NONE
+        for i in 0..m.lines.len() {
+            let l: doom.level.Line = m.lines[i]
+            if l.fs != s || l.bs == doom.level.NONE { continue }
+            if m.sectors[l.bs].floor_pic != pic { continue }
+            // A step that matches in texture counts towards the height even if it's busy.
+            height += 8.0
+            if m.sectors[l.bs].busy { continue }
+            next = l.bs
+            break
+        }
+        if next == doom.level.NONE { return }
+        move_floor(mut w, mut m, next, height, 0.25)
+        if !m.sectors[next].busy { return }
+        s = next
+    }
+}
+
+/// Runs the action of special `n` on tagged sectors. False when it isn't one we know.
+fn act(mut w: World, mut m: doom.level.Level, n: u32, tag: u32) -> bool {
+    let known: bool = false
+    for s in 0..m.sectors.len() {
+        if m.sectors[s].tag != tag || m.sectors[s].busy { continue }
+        let a: Around = around(m, s)
+        let floor: f64 = m.sectors[s].floor
+        known = true
+        match n {
+            // Doors: open, wait and close
+            4 | 29 | 63 | 90 => open_door(mut w, mut m, s, 2.0, 150),
+            105 | 108 | 111 | 114 => open_door(mut w, mut m, s, 8.0, 150),
+            // Doors: open and stay
+            2 | 46 | 61 | 86 | 103 => open_door(mut w, mut m, s, 2.0, 0),
+            99 | 106 | 109 | 112 | 115 | 133 | 134 | 135 | 136 | 137 => open_door(mut w, mut m, s, 8.0, 0),
+            // Doors: close
+            3 | 42 | 50 | 75 => close_door(mut w, mut m, s, 2.0),
+            107 | 110 | 113 | 116 => close_door(mut w, mut m, s, 8.0),
+            // Lifts
+            10 | 21 | 62 | 88 => lift(mut w, mut m, s, 4.0),
+            120 | 121 | 122 | 123 => lift(mut w, mut m, s, 8.0),
+            // Floors down
+            19 | 45 | 83 | 102 => move_floor(mut w, mut m, s, a.high_floor, 1.0),
+            23 | 37 | 38 | 60 | 82 | 84 => move_floor(mut w, mut m, s, a.low_floor, 1.0),
+            36 | 70 | 71 | 98 => move_floor(mut w, mut m, s, if a.high_floor != floor { a.high_floor + 8.0 } else { floor }, 4.0),
+            // Floors up
+            15 | 58 | 59 | 66 | 92 | 93 => move_floor(mut w, mut m, s, floor + 24.0, 1.0),
+            14 | 67 => move_floor(mut w, mut m, s, floor + 32.0, 0.5),
+            5 | 24 | 64 | 91 | 101 => move_floor(mut w, mut m, s, std.f64.min(a.low_ceil, m.sectors[s].ceil), 1.0),
+            18 | 69 | 119 | 128 => move_floor(mut w, mut m, s, a.next_floor, 1.0),
+            20 | 22 | 47 | 68 | 95 => move_floor(mut w, mut m, s, a.next_floor, 0.5),
+            129 | 130 | 131 | 132 => move_floor(mut w, mut m, s, a.next_floor, 4.0),
+            7 | 8 | 100 | 127 => build_stairs(mut w, mut m, s),
+            // Lights
+            12 | 80 | 138 => set_light(mut m, s, if n == 138 { 255 } else { a.light }),
+            13 | 81 => set_light(mut m, s, 255),
+            35 | 79 | 139 => set_light(mut m, s, 35),
+            _ => { return false }
+        }
+    }
+    known
+}
+
+fn set_light(mut m: doom.level.Level, s: u64, light: i32) {
+    m.sectors[s].light = light
+    m.sectors[s].light_max = light
+    m.sectors[s].special = 0
+}
+
+// ── Lines ──────────────────────────────────────────────────────────────────────────────────────
+
+fn teleport(mut w: World, m: doom.level.Level, tag: u32) -> bool {
+    for i in 0..m.exits.len() {
+        let t: doom.level.Thing = m.exits[i]
+        if m.sectors[t.sector].tag != tag { continue }
+        let s: Spot = spot(m, t.x, t.y)
+        w.p.x = t.x
+        w.p.y = t.y
+        w.p.floor = s.floor
+        w.p.ceil = s.ceil
+        w.p.z = s.floor
+        w.p.angle = t.angle
+        w.p.mx = 0.0
+        w.p.my = 0.0
+        w.p.eyes = EYES
+        w.p.eyes_speed = 0.0
+        return true
+    }
+    false
+}
+
+/// The player stepped over line `i`, from its front when `front`.
+fn cross(mut w: World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, i: u64, front: bool) {
+    let l: doom.level.Line = m.lines[i]
+    match l.special {
+        52 => w.exit = 1,
+        124 => w.exit = 2,
+        39 => { if front && teleport(mut w, m, l.tag) { m.lines[i].special = 0 } }
+        97 => { if front { let _ = teleport(mut w, m, l.tag) } }
+        // Walk once
+        2 | 3 | 4 | 5 | 8 | 10 | 12 | 13 | 19 | 22 | 35 | 36 | 37 | 38 | 58 | 59 | 100 | 108 | 109 | 110 | 119 | 121 | 130 => {
+            if act(mut w, mut m, l.special, l.tag) { m.lines[i].special = 0 }
+        }
+        // Walk any number of times
+        75 | 79 | 80 | 81 | 82 | 83 | 84 | 86 | 88 | 90 | 91 | 92 | 93 | 95 | 98 | 105 | 106 | 107 | 120 | 128 | 129 => {
+            let _ = act(mut w, mut m, l.special, l.tag)
+        }
+        _ => {}
+    }
+}
+
+/// Swaps SW1xxx for SW2xxx (or back) on a switch.
+fn flip_switch(mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, side: u64) {
+    let sd: doom.level.Side = m.sides[side]
+    m.sides[side].upper = other_face(mut g, wad, sd.upper)
+    m.sides[side].lower = other_face(mut g, wad, sd.lower)
+    m.sides[side].mid = other_face(mut g, wad, sd.mid)
+}
+
+fn other_face(mut g: doom.gfx.Gfx, wad: doom.wad.Wad, id: u64) -> u64 {
+    let n: u64 = g.tex[id].name
+    if n & 0xffff != doom.wad.name_of("SW") { return id }
+    let digit: u64 = doom.wad.name_byte(n, 2)
+    if digit != 49 && digit != 50 { return id }
+    let to: u64 = g.texture(n ^ (3u64 << 16u64))
+    if to == 0 { return id }
+    g.want_texture(wad, to)
+    to
+}
+
+/// The player pressed use on the front of line `i`.
+fn press(mut w: World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, i: u64) {
+    let l: doom.level.Line = m.lines[i]
+    match l.special {
+        // Doors worked by hand. Locked ones open too: there are no keys yet.
+        1 | 26 | 27 | 28 | 117 => {
+            if l.bs == doom.level.NONE { return }
+            if m.sectors[l.bs].busy {
+                for k in 0..w.movers.len() {
+                    if w.movers[k].sector == l.bs && w.movers[k].motion == .Door {
+                        w.movers[k].dir = if w.movers[k].dir == -1 { 1 } else { -1 }
+                    }
+                }
+            } else {
+                open_door(mut w, mut m, l.bs, if l.special == 117 { 8.0 } else { 2.0 }, 150)
+            }
+        }
+        31 | 32 | 33 | 34 | 118 => {
+            if l.bs == doom.level.NONE { return }
+            open_door(mut w, mut m, l.bs, if l.special == 118 { 8.0 } else { 2.0 }, 0)
+            m.lines[i].special = 0
+        }
+        11 | 51 => {
+            flip_switch(mut m, mut g, wad, l.front)
+            w.exit = if l.special == 11 { 1 } else { 2 }
+        }
+        // Switches that work once
+        7 | 14 | 15 | 18 | 20 | 21 | 23 | 29 | 50 | 71 | 101 | 102 | 103 | 111 | 112 | 113 | 122 | 127 | 131 | 133 | 135 | 137 => {
+            if act(mut w, mut m, l.special, l.tag) {
+                m.lines[i].special = 0
+                flip_switch(mut m, mut g, wad, l.front)
+            }
+        }
+        // Switches that keep working
+        42 | 45 | 60 | 61 | 62 | 63 | 64 | 66 | 67 | 68 | 69 | 70 | 99 | 114 | 115 | 116 | 123 | 132 | 134 | 136 | 138 | 139 => {
+            if act(mut w, mut m, l.special, l.tag) { flip_switch(mut m, mut g, wad, l.front) }
+        }
+        _ => {}
+    }
+}
+
+/// Reaches out from the player and presses the first line that can be, unless a wall is nearer.
+fn use_lines(mut w: World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad) {
+    let rx: f64 = w.p.angle.cos() * REACH
+    let ry: f64 = w.p.angle.sin() * REACH
+    let best: f64 = 2.0
+    let hit: u64 = doom.wad.NONE
+    for i in 0..m.lines.len() {
+        let l: doom.level.Line = m.lines[i]
+        let det: f64 = rx * l.dy - ry * l.dx
+        if det == 0.0 { continue }
+        let ox: f64 = l.x1 - w.p.x
+        let oy: f64 = l.y1 - w.p.y
+        let t: f64 = (ox * l.dy - oy * l.dx) / det
+        let k: f64 = (ox * ry - oy * rx) / det
+        if t < 0.0 || t > 1.0 || k < 0.0 || k > 1.0 || t >= best { continue }
+        if l.special == 0 && l.bs != doom.level.NONE && l.fs != doom.level.NONE {
+            let f: doom.level.Sector = m.sectors[l.fs]
+            let b: doom.level.Sector = m.sectors[l.bs]
+            if std.f64.min(f.ceil, b.ceil) > std.f64.max(f.floor, b.floor) { continue }
+        }
+        best = t
+        hit = i
+    }
+    if hit == doom.wad.NONE { return }
+    let l: doom.level.Line = m.lines[hit]
+    if doom.level.on_right(w.p.x, w.p.y, l.x1, l.y1, l.dx, l.dy) { press(mut w, mut m, mut g, wad, hit) }
+}
+
+// ── Tics ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Would the player be squeezed with the sectors as they are now?
+fn squeezed(w: World, m: doom.level.Level) -> bool {
+    let s: Spot = spot(m, w.p.x, w.p.y)
+    s.ok && s.ceil - s.floor < HEIGHT
+}
+
+fn run_mover(mut w: World, mut m: doom.level.Level, k: u64) {
+    let v: Mover = w.movers[k]
+    let s: u64 = v.sector
+    if v.dir == 0 {
+        if v.timer > 1 {
+            w.movers[k].timer = v.timer - 1
+        } else {
+            w.movers[k].dir = if v.motion == .Door { -1 } else { 1 }
+        }
+        return
+    }
+    let was: f64 = if v.motion == .Door { m.sectors[s].ceil } else { m.sectors[s].floor }
+    let now: f64 = std.f64.max(v.low, std.f64.min(v.high, was + v.dir.to_f64() * v.speed))
+    if v.motion == .Door { m.sectors[s].ceil = now } else { m.sectors[s].floor = now }
+    let tightens: bool = (v.motion == .Door) == (v.dir < 0)
+    if tightens && squeezed(w, m) {
+        if v.motion == .Door { m.sectors[s].ceil = was } else { m.sectors[s].floor = was }
+        // Doors and lifts back off; a plain floor waits for the player to move.
+        if v.motion != .Floor { w.movers[k].dir = 0 - v.dir }
+        return
+    }
+    let end: f64 = if v.dir > 0 { v.high } else { v.low }
+    if now != end { return }
+    // A door that opened, or a lift that reached the bottom, may be due to go back.
+    let returns: bool = v.wait > 0 && (v.motion == .Door && v.dir > 0 || v.motion == .Lift && v.dir < 0)
+    if returns {
+        w.movers[k].dir = 0
+        w.movers[k].timer = v.wait
+    } else {
+        w.movers[k].done = true
+        m.sectors[s].busy = false
+    }
+}
+
+@overflow(wrap)
+fn random(mut w: World) -> u32 {
+    w.rng = w.rng ^ (w.rng << 13u32)
+    w.rng = w.rng ^ (w.rng >> 17u32)
+    w.rng = w.rng ^ (w.rng << 5u32)
+    w.rng & 0xff
+}
+
+fn blink(mut w: World, mut m: doom.level.Level) {
+    for i in 0..m.sectors.len() {
+        let s: doom.level.Sector = m.sectors[i]
+        let dark: i32 = if s.light_min == s.light_max { 0 } else { s.light_min }
+        match s.special {
+            1 => {
+                if w.tic % 4 == 0 {
+                    let roll: u32 = random(mut w)
+                    m.sectors[i].light = if roll < 40 { s.light_min } else { s.light_max }
+                }
+            }
+            2 | 4 | 13 => m.sectors[i].light = if w.tic % 20 < 5 { s.light_max } else { dark },
+            3 | 12 => m.sectors[i].light = if w.tic % 40 < 5 { s.light_max } else { dark },
+            8 => {
+                let span: i32 = s.light_max - s.light_min
+                if span > 0 {
+                    let at: i32 = (w.tic * 8).to_i32() % (span * 2)
+                    m.sectors[i].light = s.light_min + (if at < span { at } else { span * 2 - at })
+                }
+            }
+            17 => {
+                if w.tic % 4 == 0 {
+                    let drop: i32 = (random(mut w) & 3).to_i32() * 16
+                    m.sectors[i].light = std.num.max(s.light_max - drop, s.light_min)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn step(mut w: World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, keys: u32) {
+    w.tic += 1
+    g.animate(w.tic)
+    blink(mut w, mut m)
+    for i in 0..m.lines.len() {
+        if m.lines[i].special == 48 {
+            let side: u64 = m.lines[i].front
+            m.sides[side].xoff += 1.0
+        }
+    }
+
+    for k in 0..w.movers.len() { run_mover(mut w, mut m, k) }
+    w.movers.retain({ v => !v.done })
+
+    // Thrust, on the ground only.
+    let run: bool = keys & RUN != 0
+    if w.p.z <= w.p.floor {
+        let ahead: f64 = if run { 1.5625 } else { 0.78125 }
+        let aside: f64 = if run { 1.25 } else { 0.75 }
+        let f: f64 = 0.0
+        let s: f64 = 0.0
+        if keys & FORWARD != 0 { f += ahead }
+        if keys & BACK != 0 { f -= ahead }
+        if keys & RIGHT != 0 { s += aside }
+        if keys & LEFT != 0 { s -= aside }
+        let c: f64 = w.p.angle.cos()
+        let n: f64 = w.p.angle.sin()
+        w.p.mx += c * f + n * s
+        w.p.my += n * f - c * s
+    }
+
+    // Halve long moves so nothing thin is stepped over.
+    if w.p.mx.abs() > 8.0 || w.p.my.abs() > 8.0 {
+        let hx: f64 = w.p.mx / 2.0
+        let hy: f64 = w.p.my / 2.0
+        slide(mut w, mut m, mut g, wad, hx, hy)
+        let rx: f64 = w.p.mx / 2.0
+        let ry: f64 = w.p.my / 2.0
+        slide(mut w, mut m, mut g, wad, rx, ry)
+    } else {
+        let hx: f64 = w.p.mx
+        let hy: f64 = w.p.my
+        slide(mut w, mut m, mut g, wad, hx, hy)
+    }
+    if w.p.z <= w.p.floor {
+        w.p.mx *= FRICTION
+        w.p.my *= FRICTION
+        if w.p.mx.abs() < 0.0625 && w.p.my.abs() < 0.0625 && keys & 15 == 0 {
+            w.p.mx = 0.0
+            w.p.my = 0.0
+        }
+    }
+
+    // Floors and ceilings may have moved underfoot.
+    let s: Spot = spot(m, w.p.x, w.p.y)
+    if s.ok {
+        w.p.floor = s.floor
+        w.p.ceil = s.ceil
+    }
+    if w.p.z < w.p.floor {
+        // Stepping up: the eyes lag behind the feet and catch up.
+        w.p.eyes -= w.p.floor - w.p.z
+        w.p.eyes_speed = (EYES - w.p.eyes) / 8.0
+        w.p.z = w.p.floor
+        w.p.mz = 0.0
+    } else if w.p.z > w.p.floor {
+        w.p.mz -= if w.p.mz == 0.0 { 2.0 } else { 1.0 }
+        w.p.z += w.p.mz
+        if w.p.z <= w.p.floor {
+            if w.p.mz < -8.0 { w.p.eyes_speed = w.p.mz / 8.0 }
+            w.p.z = w.p.floor
+            w.p.mz = 0.0
+        }
+    }
+    w.p.eyes += w.p.eyes_speed
+    if w.p.eyes > EYES {
+        w.p.eyes = EYES
+        w.p.eyes_speed = 0.0
+    }
+    if w.p.eyes < EYES / 2.0 {
+        w.p.eyes = EYES / 2.0
+        if w.p.eyes_speed <= 0.0 { w.p.eyes_speed = 1.0 }
+    }
+    if w.p.eyes < EYES { w.p.eyes_speed += 0.25 }
+
+    let speed: f64 = std.f64.min((w.p.mx * w.p.mx + w.p.my * w.p.my) / 4.0, 16.0)
+    w.p.bob = speed / 2.0 * (w.tic.to_f64() * std.f64.TAU / 20.0).sin()
+
+    let using: bool = keys & USE != 0
+    if using && !w.p.used { use_lines(mut w, mut m, mut g, wad) }
+    w.p.used = using
+}

@@ -1,0 +1,143 @@
+/// What each map thing number looks like and whether it blocks the player.
+namespace doom.things
+
+@derive(Copy)
+pub struct Kind {
+    sprite: u64
+    /// First frame and how many to cycle through.
+    frame: u64
+    count: u64
+    /// 0 when the player can walk through it.
+    radius: f64
+    /// Drop below the ceiling for hanging things; 0 stands on the floor.
+    hang: f64
+    bright: bool
+}
+
+fn item(s: str, count: u64) -> Option<Kind> {
+    .Some(Kind { sprite: doom.wad.name_of(s), frame: 0, count: count, radius: 0.0, hang: 0.0, bright: false })
+}
+
+fn lit(s: str, count: u64) -> Option<Kind> {
+    .Some(Kind { sprite: doom.wad.name_of(s), frame: 0, count: count, radius: 0.0, hang: 0.0, bright: true })
+}
+
+fn solid(s: str, count: u64, radius: f64) -> Option<Kind> {
+    .Some(Kind { sprite: doom.wad.name_of(s), frame: 0, count: count, radius: radius, hang: 0.0, bright: false })
+}
+
+fn lamp(s: str, count: u64) -> Option<Kind> {
+    .Some(Kind { sprite: doom.wad.name_of(s), frame: 0, count: count, radius: 16.0, hang: 0.0, bright: true })
+}
+
+fn corpse(s: str, frame: u64) -> Option<Kind> {
+    .Some(Kind { sprite: doom.wad.name_of(s), frame: frame, count: 1, radius: 0.0, hang: 0.0, bright: false })
+}
+
+fn hung(s: str, count: u64, drop: f64, radius: f64) -> Option<Kind> {
+    .Some(Kind { sprite: doom.wad.name_of(s), frame: 0, count: count, radius: radius, hang: drop, bright: false })
+}
+
+pub fn kind(n: i32) -> Option<Kind> {
+    match n {
+        // Monsters
+        3004 => solid("POSS", 2, 20.0),
+        9 => solid("SPOS", 2, 20.0),
+        65 => solid("CPOS", 2, 20.0),
+        3001 => solid("TROO", 2, 20.0),
+        3002 => solid("SARG", 2, 30.0),
+        58 => solid("SARG", 2, 30.0),
+        3006 => solid("SKUL", 2, 16.0),
+        3005 => solid("HEAD", 1, 31.0),
+        3003 => solid("BOSS", 2, 24.0),
+        16 => solid("CYBR", 2, 40.0),
+        7 => solid("SPID", 2, 128.0),
+        // Weapons and ammo
+        2001 => item("SHOT", 1),
+        2002 => item("MGUN", 1),
+        2003 => item("LAUN", 1),
+        2004 => item("PLAS", 1),
+        2005 => item("CSAW", 1),
+        2006 => item("BFUG", 1),
+        2007 => item("CLIP", 1),
+        2008 => item("SHEL", 1),
+        2010 => item("ROCK", 1),
+        2046 => item("BROK", 1),
+        2047 => item("CELL", 1),
+        17 => item("CELP", 1),
+        2048 => item("AMMO", 1),
+        2049 => item("SBOX", 1),
+        8 => item("BPAK", 1),
+        // Health, armour and power-ups
+        2011 => item("STIM", 1),
+        2012 => item("MEDI", 1),
+        2014 => item("BON1", 4),
+        2015 => item("BON2", 4),
+        2018 => item("ARM1", 2),
+        2019 => item("ARM2", 2),
+        2013 => lit("SOUL", 4),
+        2022 => lit("PINV", 4),
+        2023 => lit("PSTR", 1),
+        2024 => lit("PINS", 4),
+        2025 => lit("SUIT", 1),
+        2026 => lit("PMAP", 4),
+        2045 => lit("PVIS", 2),
+        // Keys
+        5 => item("BKEY", 2),
+        6 => item("YKEY", 2),
+        13 => item("RKEY", 2),
+        38 => item("RSKU", 2),
+        39 => item("YSKU", 2),
+        40 => item("BSKU", 2),
+        // Scenery
+        2035 => solid("BAR1", 2, 10.0),
+        2028 => lamp("COLU", 1),
+        34 => lit("CAND", 1),
+        35 => lamp("CBRA", 1),
+        44 => lamp("TBLU", 4),
+        45 => lamp("TGRN", 4),
+        46 => lamp("TRED", 4),
+        55 => lamp("SMBT", 4),
+        56 => lamp("SMGT", 4),
+        57 => lamp("SMRT", 4),
+        30 => solid("COL1", 1, 16.0),
+        31 => solid("COL2", 1, 16.0),
+        32 => solid("COL3", 1, 16.0),
+        33 => solid("COL4", 1, 16.0),
+        36 => solid("COL5", 2, 16.0),
+        37 => solid("COL6", 1, 16.0),
+        41 => solid("CEYE", 3, 16.0),
+        42 => solid("FSKU", 3, 16.0),
+        43 => solid("TRE1", 1, 16.0),
+        47 => solid("SMIT", 1, 16.0),
+        48 => solid("ELEC", 1, 16.0),
+        54 => solid("TRE2", 1, 32.0),
+        25 => solid("POL1", 1, 16.0),
+        26 => solid("POL6", 2, 16.0),
+        27 => solid("POL4", 1, 16.0),
+        28 => solid("POL2", 1, 16.0),
+        29 => solid("POL3", 2, 16.0),
+        // The dead
+        10 => corpse("PLAY", 22),
+        12 => corpse("PLAY", 22),
+        15 => corpse("PLAY", 13),
+        18 => corpse("POSS", 11),
+        19 => corpse("SPOS", 11),
+        20 => corpse("TROO", 12),
+        21 => corpse("SARG", 13),
+        22 => corpse("HEAD", 11),
+        23 => corpse("SKUL", 10),
+        24 => corpse("POL5", 0),
+        49 => hung("GOR1", 3, 68.0, 16.0),
+        50 => hung("GOR2", 1, 84.0, 16.0),
+        51 => hung("GOR3", 1, 84.0, 16.0),
+        52 => hung("GOR4", 1, 68.0, 16.0),
+        53 => hung("GOR5", 1, 52.0, 16.0),
+        59 => hung("GOR2", 1, 84.0, 0.0),
+        60 => hung("GOR4", 1, 68.0, 0.0),
+        61 => hung("GOR3", 1, 52.0, 0.0),
+        62 => hung("GOR5", 1, 52.0, 0.0),
+        63 => hung("GOR1", 3, 68.0, 0.0),
+        _ => .None,
+    }
+}

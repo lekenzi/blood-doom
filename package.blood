@@ -1,0 +1,8 @@
+/// A Doom engine in Blood, compiled to freestanding WebAssembly.
+Package {
+    name: "doom"
+    entry: "doom.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["doom_*"] }
+}

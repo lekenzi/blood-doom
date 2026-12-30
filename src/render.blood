@@ -1,0 +1,380 @@
+/// Software renderer: front-to-back BSP walk, one pixel column at a time.
+///
+/// Solid walls close columns as they're drawn, so nothing hidden is ever painted. Every wall and
+/// flat pixel also writes its distance, which is all that sprites and see-through walls need to
+/// be drawn afterwards in any order.
+namespace doom.render
+
+pub const W: u64 = 640
+pub const H: u64 = 400
+const CX: f64 = 320.0
+const CY: f64 = 200.0
+/// 90 degrees across; Doom's pixels are 1.2 times taller than wide, so both axes share it.
+const FOCAL: f64 = 320.0
+const NEAR: f64 = 1.0
+/// How far a sprite may sink into a surface before it's hidden.
+const SPRITE_BIAS: f64 = 4.0
+
+@derive(Copy)
+pub struct Eye { x: f64, y: f64, z: f64, angle: f64 }
+
+/// A two-sided wall with a middle texture, held back until everything solid is drawn.
+@derive(Copy)
+struct Masked { seg: u64, x1: u64, x2: u64, iz0: f64, diz: f64, uz0: f64, duz: f64 }
+
+pub struct Rend {
+    /// The rows still open in each column: `top[x]..bot[x]`.
+    top: Vec<i32>
+    bot: Vec<i32>
+    depth: Vec<f32>
+    /// Distance to a plane one unit from the eye, per row.
+    slope: Vec<f64>
+    masked: Vec<Masked>
+    open: u64
+    eye: Eye
+    cos: f64
+    sin: f64
+}
+
+pub fn Rend.new() -> Rend {
+    let slope = Vec.with_capacity<f64>(H)
+    for y in 0..H { slope.push(FOCAL / (y.to_f64() + 0.5 - CY).abs()) }
+    Rend {
+        top: Vec.filled<i32>(W, 0i32)
+        bot: Vec.filled<i32>(W, H.to_i32())
+        depth: Vec.filled<f32>(W * H, 0.0f32)
+        slope: move slope
+        masked: []
+        open: W
+        eye: Eye { x: 0.0, y: 0.0, z: 0.0, angle: 0.0 }
+        cos: 1.0
+        sin: 0.0
+    }
+}
+
+/// First pixel row or column whose centre is at or past `v`, held inside `lo..=hi`.
+@inline
+fn edge(v: f64, lo: i32, hi: i32) -> i32 {
+    let e: i32 = (v - 0.5).ceil().to_i32()
+    if e < lo { lo } else if e > hi { hi } else { e }
+}
+
+/// Doom's light falloff: the row of the shade table for a sector light at distance `z`.
+@inline
+fn shade_row(light: i32, z: f64) -> u64 {
+    let level: i32 = if light < 0 { 0 } else if light > 255 { 15 } else { light >> 4i32 }
+    let near: f64 = std.f64.min(1280.0 / z, 24.0)
+    let row: i32 = (15 - level) * 4 - near.to_i32()
+    let held: i32 = if row < 0 { 0 } else if row > 31 { 31 } else { row }
+    held.to_u64() * 256
+}
+
+@inline
+fn wrap(v: f64, size: u64) -> u64 {
+    let n: i32 = size.to_i32()
+    let r: i32 = v.floor().to_i32() % n
+    (if r < 0 { r + n } else { r }).to_u64()
+}
+
+fn draw_flat(mut r: Rend, g: doom.gfx.Gfx, sky: u64, mut fb: [u32], x: u64, y1: i32, y2: i32, plane: f64, pic: u64, light: i32) {
+    if y1 >= y2 { return }
+    let side: f64 = (x.to_f64() + 0.5 - CX) / FOCAL
+    if pic == g.sky_flat {
+        let a: f64 = r.eye.angle - side.atan()
+        let u: u64 = wrap(a / std.f64.TAU * 1024.0, g.tex[sky].w)
+        let h: u64 = g.tex[sky].h
+        for y in y1.to_u64()..y2.to_u64() {
+            let v: i32 = (100.0 + (y.to_f64() + 0.5 - CY) * 0.5).to_i32()
+            let row: u64 = if v < 0 { 0 } else if v.to_u64() >= h { h - 1 } else { v.to_u64() }
+            let c: u16 = g.tex[sky].pix[u * h + row]
+            fb[y * W + x] = g.shade[(c & 0xff).to_u64()]
+            r.depth[y * W + x] = 1000000.0f32
+        }
+        return
+    }
+    let base: u64 = g.flat_now[pic] * 4096
+    let dx: f64 = r.cos + side * r.sin
+    let dy: f64 = r.sin - side * r.cos
+    let height: f64 = (plane - r.eye.z).abs()
+    for y in y1.to_u64()..y2.to_u64() {
+        let z: f64 = std.f64.max(height * r.slope[y], 0.01)
+        let u: i32 = (r.eye.x + z * dx).floor().to_i32() & 63
+        let v: i32 = (0.0 - (r.eye.y + z * dy)).floor().to_i32() & 63
+        let c: u8 = g.flats[base + (v * 64 + u).to_u64()]
+        fb[y * W + x] = g.shade[shade_row(light, z) + c.to_u64()]
+        r.depth[y * W + x] = z.to_f32()
+    }
+}
+
+/// Paints rows `y1..y2` with texture `id`, whose top edge sits at height `anchor`.
+fn draw_wall(mut r: Rend, g: doom.gfx.Gfx, mut fb: [u32], x: u64, y1: i32, y2: i32, id0: u64, u: f64, anchor: f64, iz: f64, light: i32) {
+    if y1 >= y2 { return }
+    let z: f64 = 1.0 / iz
+    let id: u64 = g.tex_now[id0]
+    let step: f64 = z / FOCAL
+    let v: f64 = anchor - r.eye.z + (y1.to_f64() + 0.5 - CY) * step
+    let shade: u64 = shade_row(light, z)
+    let zf: f32 = z.to_f32()
+    if id == 0 {
+        for y in y1.to_u64()..y2.to_u64() {
+            fb[y * W + x] = g.shade[shade]
+            r.depth[y * W + x] = zf
+        }
+        return
+    }
+    let h: u64 = g.tex[id].h
+    let col: u64 = wrap(u, g.tex[id].w) * h
+    for y in y1.to_u64()..y2.to_u64() {
+        let c: u16 = g.tex[id].pix[col + wrap(v, h)]
+        fb[y * W + x] = g.shade[shade + (c & 0xff).to_u64()]
+        r.depth[y * W + x] = zf
+        v += step
+    }
+}
+
+/// Doom shades north-south and east-west walls differently so corners read.
+fn wall_light(light: i32, s: doom.level.Seg) -> i32 {
+    if s.y1 == s.y2 { light - 16 } else if s.x1 == s.x2 { light + 16 } else { light }
+}
+
+fn draw_seg(mut r: Rend, m: doom.level.Level, g: doom.gfx.Gfx, mut fb: [u32], si: u64) {
+    let s: doom.level.Seg = m.segs[si]
+    if s.side == doom.level.NONE || s.fs == doom.level.NONE { return }
+    if !doom.level.on_right(r.eye.x, r.eye.y, s.x1, s.y1, s.x2 - s.x1, s.y2 - s.y1) { return }
+
+    // Into view space: z ahead, t to the right.
+    let ax: f64 = s.x1 - r.eye.x
+    let ay: f64 = s.y1 - r.eye.y
+    let bx: f64 = s.x2 - r.eye.x
+    let by: f64 = s.y2 - r.eye.y
+    let z1: f64 = ax * r.cos + ay * r.sin
+    let t1: f64 = ax * r.sin - ay * r.cos
+    let z2: f64 = bx * r.cos + by * r.sin
+    let t2: f64 = bx * r.sin - by * r.cos
+    if z1 < NEAR && z2 < NEAR { return }
+    let sd: doom.level.Side = m.sides[s.side]
+    let u1: f64 = s.off + sd.xoff
+    let u2: f64 = u1 + std.f64.hypot(s.x2 - s.x1, s.y2 - s.y1)
+    if z1 < NEAR {
+        let k: f64 = (NEAR - z1) / (z2 - z1)
+        t1 += (t2 - t1) * k
+        u1 += (u2 - u1) * k
+        z1 = NEAR
+    } else if z2 < NEAR {
+        let k: f64 = (NEAR - z1) / (z2 - z1)
+        t2 = t1 + (t2 - t1) * k
+        u2 = u1 + (u2 - u1) * k
+        z2 = NEAR
+    }
+    let sx1: f64 = CX + t1 / z1 * FOCAL
+    let sx2: f64 = CX + t2 / z2 * FOCAL
+    let x1: i32 = edge(sx1, 0, W.to_i32())
+    let x2: i32 = edge(sx2, 0, W.to_i32())
+    if x1 >= x2 { return }
+
+    // 1/z and u/z are straight lines across the screen.
+    let span: f64 = 1.0 / (sx2 - sx1)
+    let diz: f64 = (1.0 / z2 - 1.0 / z1) * span
+    let duz: f64 = (u2 / z2 - u1 / z1) * span
+    let iz0: f64 = 1.0 / z1 + (0.5 - sx1) * diz
+    let uz0: f64 = u1 / z1 + (0.5 - sx1) * duz
+
+    let ln: doom.level.Line = m.lines[s.line]
+    let f: doom.level.Sector = m.sectors[s.fs]
+    let solid: bool = s.bs == doom.level.NONE
+    let b: doom.level.Sector = if solid { f } else { m.sectors[s.bs] }
+    let light: i32 = wall_light(f.light, s)
+    let both_sky: bool = !solid && f.ceil_pic == g.sky_flat && b.ceil_pic == g.sky_flat
+
+    let mid_anchor: f64 = sd.yoff + (if ln.flags & 16 != 0 { f.floor + g.tex[sd.mid].h.to_f64() } else { f.ceil })
+    let up_anchor: f64 = sd.yoff + (if ln.flags & 8 != 0 { f.ceil } else { b.ceil + g.tex[sd.upper].h.to_f64() })
+    let low_anchor: f64 = sd.yoff + (if ln.flags & 16 != 0 { f.ceil } else { b.floor })
+
+    if !solid && sd.mid != 0 {
+        r.masked.push(Masked { seg: si, x1: x1.to_u64(), x2: x2.to_u64(), iz0: iz0, diz: diz, uz0: uz0, duz: duz })
+    }
+
+    for x in x1.to_u64()..x2.to_u64() {
+        let lo: i32 = r.top[x]
+        let hi: i32 = r.bot[x]
+        if lo >= hi { continue }
+        let iz: f64 = iz0 + diz * x.to_f64()
+        let u: f64 = (uz0 + duz * x.to_f64()) / iz
+        let scale: f64 = FOCAL * iz
+        let ceil_y: i32 = edge(CY - (f.ceil - r.eye.z) * scale, lo, hi)
+        let floor_y: i32 = edge(CY - (f.floor - r.eye.z) * scale, ceil_y, hi)
+        if solid {
+            draw_flat(mut r, g, m.sky, mut fb, x, lo, ceil_y, f.ceil, f.ceil_pic, f.light)
+            draw_wall(mut r, g, mut fb, x, ceil_y, floor_y, sd.mid, u, mid_anchor, iz, light)
+            draw_flat(mut r, g, m.sky, mut fb, x, floor_y, hi, f.floor, f.floor_pic, f.light)
+            r.top[x] = hi
+            r.open -= 1
+            continue
+        }
+        let up_y: i32 = edge(CY - (b.ceil - r.eye.z) * scale, ceil_y, floor_y)
+        let low_y: i32 = edge(CY - (b.floor - r.eye.z) * scale, up_y, floor_y)
+        if both_sky {
+            // Open sky runs straight through a change of ceiling height.
+            draw_flat(mut r, g, m.sky, mut fb, x, lo, up_y, f.ceil, f.ceil_pic, f.light)
+        } else {
+            draw_flat(mut r, g, m.sky, mut fb, x, lo, ceil_y, f.ceil, f.ceil_pic, f.light)
+            draw_wall(mut r, g, mut fb, x, ceil_y, up_y, sd.upper, u, up_anchor, iz, light)
+        }
+        draw_wall(mut r, g, mut fb, x, low_y, floor_y, sd.lower, u, low_anchor, iz, light)
+        draw_flat(mut r, g, m.sky, mut fb, x, floor_y, hi, f.floor, f.floor_pic, f.light)
+        r.top[x] = up_y
+        r.bot[x] = low_y
+        if up_y >= low_y || b.ceil <= b.floor {
+            r.top[x] = low_y
+            r.open -= 1
+        }
+    }
+}
+
+/// False when a box is behind the eye, off screen, or behind columns that are all closed.
+fn visible(r: Rend, b: doom.level.Bounds) -> bool {
+    let xs: [f64; 4] = [b.left, b.right, b.left, b.right]
+    let ys: [f64; 4] = [b.top, b.top, b.bottom, b.bottom]
+    let lo: f64 = 1000000.0
+    let hi: f64 = -1000000.0
+    let behind: u64 = 0
+    for i in 0..4u64 {
+        let dx: f64 = xs[i] - r.eye.x
+        let dy: f64 = ys[i] - r.eye.y
+        let z: f64 = dx * r.cos + dy * r.sin
+        if z < NEAR {
+            behind += 1
+        } else {
+            let sx: f64 = CX + (dx * r.sin - dy * r.cos) / z * FOCAL
+            lo = std.f64.min(lo, sx)
+            hi = std.f64.max(hi, sx)
+        }
+    }
+    if behind == 4 { return false }
+    if behind > 0 { return true }
+    if hi < 0.0 || lo >= W.to_f64() { return false }
+    let x1: u64 = lo.to_u64()
+    let x2: u64 = std.num.min(hi.to_u64() + 1, W)
+    for x in x1..x2 { if r.top[x] < r.bot[x] { return true } }
+    false
+}
+
+fn walk(mut r: Rend, m: doom.level.Level, g: doom.gfx.Gfx, mut fb: [u32], n: u64) {
+    if r.open == 0 { return }
+    if n & 0x8000 != 0 {
+        let l: doom.level.Leaf = m.leaves[n & 0x7fff]
+        for i in 0..l.count { draw_seg(mut r, m, g, mut fb, l.first + i) }
+        return
+    }
+    let k: doom.level.Node = m.nodes[n]
+    if doom.level.on_right(r.eye.x, r.eye.y, k.x, k.y, k.dx, k.dy) {
+        walk(mut r, m, g, mut fb, k.right)
+        if visible(r, k.lb) { walk(mut r, m, g, mut fb, k.left) }
+    } else {
+        walk(mut r, m, g, mut fb, k.left)
+        if visible(r, k.rb) { walk(mut r, m, g, mut fb, k.right) }
+    }
+}
+
+fn draw_masked(mut r: Rend, m: doom.level.Level, g: doom.gfx.Gfx, mut fb: [u32], k: Masked) {
+    let s: doom.level.Seg = m.segs[k.seg]
+    let sd: doom.level.Side = m.sides[s.side]
+    let f: doom.level.Sector = m.sectors[s.fs]
+    let b: doom.level.Sector = m.sectors[s.bs]
+    let id: u64 = g.tex_now[sd.mid]
+    let h: u64 = g.tex[id].h
+    let floor: f64 = std.f64.max(f.floor, b.floor)
+    let ceil: f64 = std.f64.min(f.ceil, b.ceil)
+    let anchor: f64 = sd.yoff + (if m.lines[s.line].flags & 16 != 0 { floor + h.to_f64() } else { ceil })
+    let head: f64 = std.f64.min(anchor, ceil)
+    let foot: f64 = std.f64.max(anchor - h.to_f64(), floor)
+    let light: i32 = wall_light(f.light, s)
+    for x in k.x1..k.x2 {
+        let iz: f64 = k.iz0 + k.diz * x.to_f64()
+        let z: f64 = 1.0 / iz
+        let scale: f64 = FOCAL * iz
+        let y1: i32 = edge(CY - (head - r.eye.z) * scale, 0, H.to_i32())
+        let y2: i32 = edge(CY - (foot - r.eye.z) * scale, y1, H.to_i32())
+        let col: u64 = wrap((k.uz0 + k.duz * x.to_f64()) * z, g.tex[id].w) * h
+        let shade: u64 = shade_row(light, z)
+        for y in y1.to_u64()..y2.to_u64() {
+            let at: u64 = y * W + x
+            if r.depth[at].to_f64() < z - 0.5 { continue }
+            let v: f64 = anchor - r.eye.z + (y.to_f64() + 0.5 - CY) / scale
+            let row: u64 = v.to_u64()
+            if row >= h { continue }
+            let c: u16 = g.tex[id].pix[col + row]
+            if c == doom.gfx.HOLE { continue }
+            fb[at] = g.shade[shade + c.to_u64()]
+            r.depth[at] = z.to_f32()
+        }
+    }
+}
+
+fn draw_thing(mut r: Rend, m: doom.level.Level, g: doom.gfx.Gfx, mut fb: [u32], t: doom.level.Thing, tic: u64) {
+    let dx: f64 = t.x - r.eye.x
+    let dy: f64 = t.y - r.eye.y
+    let z: f64 = dx * r.cos + dy * r.sin
+    if z < 4.0 { return }
+    let side: f64 = dx * r.sin - dy * r.cos
+    if side.abs() > z * 2.0 + 64.0 { return }
+
+    // Eight views, 45 degrees apart, counted from the thing's own front.
+    let turn: f64 = (dy.atan2(dx) - t.angle + std.f64.PI * 1.125) / std.f64.TAU
+    let rot: u64 = ((turn - turn.floor()) * 8.0).to_u64() % 8 + 1
+    let frame: u64 = t.kind.frame + (tic / 8) % t.kind.count
+    let .Some(view) = g.view(t.kind.sprite, frame, rot) else { return }
+    let w: u64 = g.sprites[view.pic].w
+    let h: u64 = g.sprites[view.pic].h
+    if w == 0 || h == 0 { return }
+
+    let sec: doom.level.Sector = m.sectors[t.sector]
+    let base: f64 = if t.kind.hang > 0.0 { sec.ceil - t.kind.hang } else { sec.floor }
+    let head: f64 = base + g.sprites[view.pic].top.to_f64()
+    // Vanilla let feet dip through the floor; with a depth buffer they'd be cut off.
+    if t.kind.hang == 0.0 { head = std.f64.max(head, base + h.to_f64()) }
+
+    let scale: f64 = FOCAL / z
+    let left: f64 = CX + (side - g.sprites[view.pic].left.to_f64()) * scale
+    let x1: i32 = edge(left, 0, W.to_i32())
+    let x2: i32 = edge(left + w.to_f64() * scale, x1, W.to_i32())
+    let top: f64 = CY - (head - r.eye.z) * scale
+    let y1: i32 = edge(top, 0, H.to_i32())
+    let y2: i32 = edge(top + h.to_f64() * scale, y1, H.to_i32())
+    let shade: u64 = if t.kind.bright { 0 } else { shade_row(sec.light, z) }
+    for x in x1.to_u64()..x2.to_u64() {
+        let u: u64 = std.num.min(((x.to_f64() + 0.5 - left) / scale).to_u64(), w - 1)
+        let col: u64 = (if view.flip { w - 1 - u } else { u }) * h
+        for y in y1.to_u64()..y2.to_u64() {
+            let at: u64 = y * W + x
+            if r.depth[at].to_f64() < z - SPRITE_BIAS { continue }
+            let v: u64 = std.num.min(((y.to_f64() + 0.5 - top) / scale).to_u64(), h - 1)
+            let c: u16 = g.sprites[view.pic].pix[col + v]
+            if c == doom.gfx.HOLE { continue }
+            fb[at] = g.shade[shade + c.to_u64()]
+            r.depth[at] = z.to_f32()
+        }
+    }
+}
+
+pub fn frame(mut r: Rend, m: doom.level.Level, g: doom.gfx.Gfx, mut fb: [u32], eye: Eye, tic: u64) {
+    r.eye = eye
+    r.cos = eye.angle.cos()
+    r.sin = eye.angle.sin()
+    r.open = W
+    r.masked.clear()
+    for x in 0..W {
+        r.top[x] = 0
+        r.bot[x] = H.to_i32()
+    }
+    for i in 0..(W * H) {
+        fb[i] = 0xff00_0000u32
+        r.depth[i] = 1000000.0f32
+    }
+    walk(mut r, m, g, mut fb, if m.nodes.len() == 0 { 0x8000 } else { m.nodes.len() - 1 })
+    for i in 0..r.masked.len() {
+        let k: Masked = r.masked[i]
+        draw_masked(mut r, m, g, mut fb, k)
+    }
+    for i in 0..m.things.len() { draw_thing(mut r, m, g, mut fb, m.things[i], tic) }
+}
