@@ -3,7 +3,7 @@
 A Doom engine written in [Blood](https://github.com/anomalyco/blood), compiled to WebAssembly and
 served as plain static files.
 
-**Play it: https://lekenzi.github.io/blood-doom/**
+**Play it: https://blood-doom.pages.dev/**
 
 All 36 maps of Freedoom: Phase 1, with monsters, weapons, keys, secrets, sound, music and a saved
 game. The engine is written from scratch in Blood. JavaScript only passes input in and copies
