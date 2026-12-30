@@ -3,8 +3,13 @@
 A Doom engine written in [Blood](https://github.com/anomalyco/blood), compiled to WebAssembly and
 served as plain static files.
 
-`docs/` is the whole website. Every path in it is relative, so it works from any folder, including
-a GitHub Pages project site.
+**Play it: https://lekenzi.github.io/blood-doom/**
+
+All 36 maps of Freedoom: Phase 1, with monsters, weapons, keys, secrets, sound, music and a saved
+game. The engine is written from scratch in Blood. JavaScript only passes input in and copies
+pictures and sound out.
+
+`docs/` is the whole website. Every path in it is relative, so it works from any folder.
 
 ## Build and test
 
@@ -25,16 +30,22 @@ python3 -m http.server -d docs 8666      # http://localhost:8666
 | `src/gfx.blood` | Palette, flats, textures, sprites and their animations |
 | `src/things.blood` | Map thing numbers to sprites |
 | `src/level.blood` | Loads a map |
-| `src/render.blood` | BSP renderer at 640x400 |
-| `src/play.blood` | Movement, collision, doors, lifts, switches, lights |
-| `src/doom.blood` | The exports the page calls |
+| `src/render.blood` | BSP renderer |
+| `src/play.blood` | The player, collision, doors, lifts, crushers, switches, lights |
+| `src/monsters.blood` | Tables of monsters, projectiles and effects |
+| `src/fight.blood` | Monster behaviour, shooting and damage |
+| `src/arms.blood` | Weapons and pickups |
+| `src/hud.blood` | Weapon, status bar, messages, automap, tally |
+| `src/music.blood` | MIDI player and FM synthesizer |
+| `src/doom.blood` | The exports the page calls, and saved games |
 
-## Not there yet
+## Differences from the original
 
-Fighting, monster AI, pickups, keys (locked doors open anyway), damage, crushers, the status bar,
-sound and saved games.
+The rules follow the original closely but not exactly, so recorded demos won't play back. There's
+no Nightmare skill, no multiplayer and no story text between episodes. Saved games stop loading if
+a later version changes their format.
 
 ## Game data
 
-Maps and art come from [Freedoom](https://freedoom.github.io) 0.13.0 under the BSD-style license in
+Maps, art, sounds and music come from [Freedoom](https://freedoom.github.io) 0.13.0 under the BSD-style license in
 `docs/FREEDOOM-COPYING.txt`. Don't publish the commercial Doom WADs.

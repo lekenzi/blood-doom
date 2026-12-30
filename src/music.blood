@@ -1,0 +1,392 @@
+/// Plays the WAD's MIDI songs through a two-operator FM synthesizer, using the WAD's own
+/// instrument bank, in the manner of the sound cards Doom was written for.
+namespace doom.music
+
+const VOICES: u64 = 24
+const BLOCK: u64 = 64
+/// Quiet enough to count as silent, in decibels.
+const SILENT: f64 = 96.0
+
+/// A MIDI event at a time in samples. Tempo changes are used up while reading.
+@derive(Copy)
+struct Event { at: f64, status: u32, a: u32, b: u32 }
+
+@derive(Copy)
+struct Raw { tick: u64, order: u64, status: u32, a: u32, b: u32 }
+
+@derive(Copy)
+struct Channel { program: u64, volume: f64, expression: f64, bend: f64 }
+
+/// One oscillator with its envelope. Levels are decibels below full.
+@derive(Copy)
+struct Op {
+    wave: u64
+    multiple: f64
+    level: f64
+    attack: f64
+    decay: f64
+    sustain: f64
+    release: f64
+    /// Holds at the sustain level until the key is let go.
+    holds: bool
+    phase: f64
+    drop: f64
+    /// 0 attack, 1 decay, 2 sustain, 3 release.
+    stage: u32
+    gain: f64
+}
+
+@derive(Copy)
+struct Voice {
+    live: bool
+    channel: u64
+    note: u64
+    pitch: f64
+    loud: f64
+    age: u64
+    m: Op
+    c: Op
+    feedback: f64
+    additive: bool
+    last1: f64
+    last2: f64
+}
+
+pub struct Synth {
+    bank: Vec<u8>
+    rate: f64
+    waves: Vec<f32>
+    events: Vec<Event>
+    next: u64
+    now: f64
+    length: f64
+    channels: Vec<Channel>
+    voices: Vec<Voice>
+    count: u64
+}
+
+fn quiet_op() -> Op {
+    Op { wave: 0, multiple: 1.0, level: SILENT, attack: 0.0, decay: 0.0, sustain: 0.0, release: 0.0, holds: false, phase: 0.0, drop: SILENT, stage: 3, gain: 0.0 }
+}
+
+fn quiet_voice() -> Voice {
+    Voice {
+        live: false, channel: 0, note: 0, pitch: 0.0, loud: 0.0, age: 0, m: quiet_op(), c: quiet_op(),
+        feedback: 0.0, additive: false, last1: 0.0, last2: 0.0,
+    }
+}
+
+pub fn Synth.new(w: doom.wad.Wad) -> Synth {
+    // The chip's four waves: sine, half sine, rectified sine, and quarter-sine pulses.
+    let waves = Vec.with_capacity<f32>(4096)
+    for k in 0..4u64 {
+        for i in 0..1024u64 {
+            let s: f64 = ((i.to_f64() + 0.5) / 1024.0 * std.f64.TAU).sin()
+            let v: f64 = match k {
+                0 => s,
+                1 => std.f64.max(s, 0.0),
+                2 => s.abs(),
+                _ => if i % 512 < 256 { s.abs() } else { 0.0 },
+            }
+            waves.push(v.to_f32())
+        }
+    }
+    let bank: Vec<u8> = []
+    let l: u64 = w.find(doom.wad.name_of("GENMIDI"))
+    if l != doom.wad.NONE {
+        let at: u64 = w.lumps[l].pos + 8
+        if w.lumps[l].size >= 8 + 175 * 36 { bank = w.data.view_of()[at..(at + 175 * 36)].to_vec() }
+    }
+    Synth {
+        bank: move bank, rate: 44100.0, waves: move waves, events: [], next: 0, now: 0.0, length: 0.0,
+        channels: Vec.filled<Channel>(16, Channel { program: 0, volume: 0.8, expression: 1.0, bend: 0.0 }),
+        voices: Vec.filled<Voice>(VOICES, quiet_voice()), count: 0,
+    }
+}
+
+fn be(d: [u8], at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for k in 0..n { out = out * 256 + d[at + k].to_u64() }
+    out
+}
+
+/// Loads a song. Anything that isn't MIDI leaves silence.
+pub fn Synth.play(mut s: Synth, w: doom.wad.Wad, name: u64, rate: f64) {
+    s.rate = rate
+    s.events.clear()
+    s.next = 0
+    s.now = 0.0
+    s.length = 0.0
+    for i in 0..VOICES { s.voices[i] = quiet_voice() }
+    s.rewind()
+    let l: u64 = w.find(name)
+    if l == doom.wad.NONE || s.bank.len() == 0 { return }
+    let pos: u64 = w.lumps[l].pos
+    let d: [u8] = w.data.view_of()[pos..(pos + w.lumps[l].size)]
+    if d.len() < 14 || be(d, 0, 4) != 0x4d54_6864 { return }
+    let tracks: u64 = be(d, 10, 2)
+    let beat: f64 = std.num.max(be(d, 12, 2) & 0x7fff, 1).to_f64()
+    let raw: Vec<Raw> = []
+    let at: u64 = 14
+    for _ in 0..tracks {
+        if at + 8 > d.len() { break }
+        let end: u64 = std.num.min(at + 8 + be(d, at + 4, 4), d.len())
+        read_track(d[(at + 8)..end], mut raw)
+        at = end
+    }
+    std.sort.sort_by_key(mut raw, { e => (e.tick << 24u64) | e.order })
+    let tick: u64 = 0
+    let time: f64 = 0.0
+    let per_tick: f64 = 0.5 * rate / beat
+    for i in 0..raw.len() {
+        let e: Raw = raw[i]
+        time += (e.tick - tick).to_f64() * per_tick
+        tick = e.tick
+        if e.status == 0xff {
+            per_tick = e.a.to_f64() / 1000000.0 * rate / beat
+        } else {
+            s.events.push(Event { at: time, status: e.status, a: e.a, b: e.b })
+        }
+    }
+    s.length = time + rate * 0.05
+}
+
+fn Synth.rewind(mut s: Synth) {
+    for i in 0..16u64 { s.channels[i] = Channel { program: 0, volume: 0.8, expression: 1.0, bend: 0.0 } }
+}
+
+fn read_track(d: [u8], mut out: Vec<Raw>) {
+    let at: u64 = 0
+    let tick: u64 = 0
+    let status: u32 = 0
+    while at < d.len() {
+        let wait: u64 = 0
+        while at < d.len() {
+            let b: u64 = d[at].to_u64()
+            at += 1
+            wait = wait * 128 + (b & 127)
+            if b < 128 { break }
+        }
+        tick += wait
+        if at >= d.len() { return }
+        if d[at] >= 128u8 {
+            status = d[at].to_u32()
+            at += 1
+        }
+        if status == 0xff || status == 0xf0 || status == 0xf7 {
+            let kind: u32 = 0
+            if status == 0xff {
+                if at >= d.len() { return }
+                kind = d[at].to_u32()
+                at += 1
+            }
+            let size: u64 = 0
+            while at < d.len() {
+                let b: u64 = d[at].to_u64()
+                at += 1
+                size = size * 128 + (b & 127)
+                if b < 128 { break }
+            }
+            if at + size > d.len() { return }
+            if status == 0xff && kind == 0x51 && size == 3 {
+                out.push(Raw { tick: tick, order: out.len(), status: 0xff, a: be(d, at, 3).to_u32(), b: 0 })
+            }
+            at += size
+            continue
+        }
+        if status < 128 { return }
+        let two: bool = status >> 4u32 != 12 && status >> 4u32 != 13
+        if at + (if two { 2 } else { 1 }) > d.len() { return }
+        let a: u32 = d[at].to_u32()
+        let b: u32 = if two { d[at + 1].to_u32() } else { 0 }
+        at += if two { 2 } else { 1 }
+        out.push(Raw { tick: tick, order: out.len(), status: status, a: a, b: b })
+    }
+}
+
+/// Decodes one operator: six bytes of the instrument bank.
+fn read_op(b: [u8], at: u64) -> Op {
+    let flags: u32 = b[at].to_u32()
+    let ad: u32 = b[at + 1].to_u32()
+    let sr: u32 = b[at + 2].to_u32()
+    let times: u32 = flags & 15
+    let hold: u32 = sr >> 4u32
+    Op {
+        wave: (b[at + 3] & 3u8).to_u64()
+        multiple: if times == 0 { 0.5 } else { times.to_f64() }
+        level: (b[at + 5] & 63u8).to_f64() * 0.75
+        // Each step of a rate halves the time it takes.
+        attack: if ad >> 4u32 == 0 { 0.0 } else { std.f64.exp2((ad >> 4u32).to_f64() - 1.0) * 2.0 }
+        decay: if ad & 15 == 0 { 0.0 } else { std.f64.exp2((ad & 15).to_f64() - 1.0) * 2.444 }
+        sustain: if hold == 15 { 93.0 } else { hold.to_f64() * 3.0 }
+        release: std.f64.exp2((sr & 15).to_f64() - 1.0) * 2.444
+        holds: flags & 32 != 0
+        phase: 0.0
+        drop: SILENT
+        stage: 0
+        gain: 0.0
+    }
+}
+
+fn note_on(mut s: Synth, channel: u64, note: u64, force: f64) {
+    let drum: bool = channel == 9
+    if drum && (note < 35 || note > 81) { return }
+    let id: u64 = if drum { 128 + note - 35 } else { s.channels[channel].program }
+    let at: u64 = id * 36
+    let flags: u32 = doom.wad.u16_at(s.bank, at)
+    let parts: u64 = if flags & 4 != 0 { 2 } else { 1 }
+    for k in 0..parts {
+        let v: u64 = at + 4 + k * 16
+        let base: f64 = if flags & 1 != 0 { s.bank[at + 3].to_f64() } else { note.to_f64() }
+        let shift: f64 = if flags & 1 != 0 { 0.0 } else { doom.wad.i16_at(s.bank, v + 14).to_f64() }
+        let detune: f64 = if k == 1 { (s.bank[at + 2].to_f64() / 2.0 - 64.0) / 32.0 } else { 0.0 }
+        let mix: u32 = s.bank[v + 6].to_u32()
+        let strength: u32 = (mix >> 1u32) & 7
+        let slot: u64 = free_voice(s)
+        s.count += 1
+        s.voices[slot] = Voice {
+            live: true, channel: channel, note: note, pitch: base + shift + detune, loud: force, age: s.count,
+            m: read_op(s.bank, v), c: read_op(s.bank, v + 7),
+            feedback: if strength == 0 { 0.0 } else { std.f64.exp2(strength.to_f64() - 7.0) },
+            additive: mix & 1 != 0, last1: 0.0, last2: 0.0,
+        }
+    }
+}
+
+/// A silent voice, or else the oldest, preferring those already fading.
+fn free_voice(s: Synth) -> u64 {
+    let best: u64 = 0
+    let score: u64 = std.u64.MAX
+    for i in 0..VOICES {
+        if !s.voices[i].live { return i }
+        let n: u64 = s.voices[i].age + (if s.voices[i].c.stage == 3 { 0 } else { 1_000_000_000 })
+        if n < score {
+            score = n
+            best = i
+        }
+    }
+    best
+}
+
+fn let_go(mut s: Synth, channel: u64, note: u64, all: bool) {
+    for i in 0..VOICES {
+        if s.voices[i].live && s.voices[i].channel == channel && (all || s.voices[i].note == note) {
+            s.voices[i].m.stage = 3
+            s.voices[i].c.stage = 3
+        }
+    }
+}
+
+fn handle(mut s: Synth, e: Event) {
+    let ch: u64 = (e.status & 15).to_u64()
+    match e.status >> 4u32 {
+        8 => let_go(mut s, ch, e.a.to_u64(), false),
+        9 => {
+            let_go(mut s, ch, e.a.to_u64(), false)
+            if e.b > 0 { note_on(mut s, ch, e.a.to_u64(), e.b.to_f64() / 127.0) }
+        }
+        11 => match e.a {
+            7 => s.channels[ch].volume = e.b.to_f64() / 127.0,
+            11 => s.channels[ch].expression = e.b.to_f64() / 127.0,
+            120 | 123 => let_go(mut s, ch, 0, true),
+            _ => {}
+        },
+        12 => s.channels[ch].program = (e.a & 127).to_u64(),
+        14 => s.channels[ch].bend = ((e.a + e.b * 128).to_f64() - 8192.0) / 4096.0,
+        _ => {}
+    }
+}
+
+/// Moves an envelope on by `dt` seconds.
+fn shape(mut o: Op, dt: f64) {
+    match o.stage {
+        0 => {
+            o.drop -= (o.drop + 6.0) * std.f64.min(o.attack * dt * 3.0, 1.0)
+            if o.drop <= 0.0 {
+                o.drop = 0.0
+                o.stage = 1
+            }
+        }
+        1 => {
+            o.drop += o.decay * dt
+            if o.drop >= o.sustain {
+                o.drop = std.f64.max(o.sustain, 0.0)
+                o.stage = if o.holds { 2 } else { 3 }
+            }
+        }
+        3 => o.drop = std.f64.min(o.drop + o.release * dt, SILENT),
+        _ => {}
+    }
+}
+
+fn loudness(drop: f64) -> f64 { if drop >= SILENT { 0.0 } else { std.f64.exp(drop * -0.115_129) } }
+
+/// Adds a voice to a block of samples.
+fn sing(waves: Vec<f32>, mut v: Voice, c: Channel, rate: f64, mut out: [f32]) {
+    let n: u64 = out.len()
+    let dt: f64 = n.to_f64() / rate
+    shape(mut v.m, dt)
+    shape(mut v.c, dt)
+    let volume: f64 = v.loud * c.volume * c.expression
+    let m1: f64 = loudness(v.m.level + v.m.drop) * (if v.additive { volume } else { 1.0 })
+    let c1: f64 = loudness(v.c.level + v.c.drop) * volume
+    let m0: f64 = v.m.gain
+    let c0: f64 = v.c.gain
+    let step: f64 = 440.0 * std.f64.exp2((v.pitch + c.bend - 69.0) / 12.0) / rate
+    let mw: u64 = v.m.wave * 1024
+    let cw: u64 = v.c.wave * 1024
+    for i in 0..n {
+        let k: f64 = i.to_f64() / n.to_f64()
+        let back: f64 = (v.last1 + v.last2) * v.feedback
+        let mi: u64 = (((v.m.phase + back) * 1024.0).floor().to_i32() & 1023).to_u64()
+        let m: f64 = waves[mw + mi].to_f64() * (m0 + (m1 - m0) * k)
+        v.last2 = v.last1
+        v.last1 = m
+        let bent: f64 = if v.additive { v.c.phase } else { v.c.phase + m * 4.0 }
+        let ci: u64 = ((bent * 1024.0).floor().to_i32() & 1023).to_u64()
+        let o: f64 = waves[cw + ci].to_f64() * (c0 + (c1 - c0) * k)
+        out[i] += ((if v.additive { o + m } else { o }) * 0.16).to_f32()
+        v.m.phase += step * v.m.multiple
+        v.c.phase += step * v.c.multiple
+    }
+    v.m.phase -= v.m.phase.floor()
+    v.c.phase -= v.c.phase.floor()
+    v.m.gain = m1
+    v.c.gain = c1
+    if v.c.stage == 3 && v.c.drop >= 72.0 && (!v.additive || v.m.drop >= 72.0) { v.live = false }
+}
+
+/// Fills `out` with the next stretch of music, looping at the end of the song.
+pub fn Synth.fill(mut s: Synth, mut out: [f32]) {
+    for i in 0..out.len() { out[i] = 0.0f32 }
+    if s.events.len() == 0 { return }
+    let at: u64 = 0
+    while at < out.len() {
+        let end: u64 = std.num.min(at + BLOCK, out.len())
+        while s.next < s.events.len() && s.events[s.next].at <= s.now {
+            let e: Event = s.events[s.next]
+            handle(mut s, e)
+            s.next += 1
+        }
+        for i in 0..VOICES {
+            if !s.voices[i].live { continue }
+            let v: Voice = s.voices[i]
+            let c: Channel = s.channels[v.channel]
+            sing(s.waves, mut v, c, s.rate, mut out[at..end])
+            s.voices[i] = v
+        }
+        s.now += (end - at).to_f64()
+        if s.next >= s.events.len() && s.now >= s.length {
+            s.now = 0.0
+            s.next = 0
+            for ch in 0..16u64 { let_go(mut s, ch, 0, true) }
+            s.rewind()
+        }
+        at = end
+    }
+    // Round off peaks instead of clipping them.
+    for i in 0..out.len() {
+        let x: f64 = out[i].to_f64()
+        out[i] = (x / (1.0 + x.abs())).to_f32()
+    }
+}

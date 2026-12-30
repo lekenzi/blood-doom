@@ -5,42 +5,59 @@ namespace doom
 
 const TIC: f64 = 1.0 / 35.0
 
+/// Input bit that shows the automap; the rest are in `doom.play`.
+const MAP: u32 = 128
+
 pub struct Game {
     wad: doom.wad.Wad
     gfx: doom.gfx.Gfx
     level: doom.level.Level
     world: doom.play.World
     rend: doom.render.Rend
+    synth: doom.music.Synth
+    episode: u64
+    map: u64
     /// Time not yet turned into tics, and the eye before the last tic to blend from.
     spare: f64
     last: doom.render.Eye
     ready: bool
+    /// Showing the tally; the exit taken, and whether use has been let go since.
+    leaving: u32
+    released: bool
+    saved: str
 }
 
 fn eye_of(w: doom.play.World) -> doom.render.Eye {
     doom.render.Eye { x: w.p.x, y: w.p.y, z: w.eye_z(), angle: w.p.angle }
 }
 
-fn enter(mut g: Game, episode: u64, map: u64) -> bool {
+fn enter(mut g: Game, episode: u64, map: u64, skill: u32, keep: bool) -> bool {
     let .Some(m) = doom.level.load(g.wad, mut g.gfx, episode, map) else { return false }
     g.level = move m
-    g.world = doom.play.World.new(g.level)
-    g.last = eye_of(g.world)
-    g.spare = 0.0
-    g.ready = true
+    if keep && g.ready && !g.world.p.dead {
+        let old: doom.play.World = std.mem.replace(mut g.world, doom.play.World.new(g.level, skill, .None))
+        g.world = doom.play.World.new(g.level, skill, .Some(old.p))
+    } else {
+        g.world = doom.play.World.new(g.level, skill, .None)
+    }
+    g.episode = episode
+    g.map = map
+    settle_in(mut g)
     true
 }
 
-fn advance(mut g: Game, mut fb: [u32], keys: u32, turn: f64, dt: f64) -> u32 {
-    if !g.ready { return 0 }
-    g.world.p.angle += turn
-    // After a long pause (a hidden tab), don't replay all of it.
-    g.spare += std.f64.min(dt, 0.25)
-    while g.spare >= TIC && g.world.exit == 0 {
-        g.spare -= TIC
-        g.last = eye_of(g.world)
-        doom.play.step(mut g.world, mut g.level, mut g.gfx, g.wad, keys)
-    }
+fn settle_in(mut g: Game) {
+    g.rend.seen = Vec.filled<bool>(g.level.lines.len(), false)
+    g.last = eye_of(g.world)
+    g.spare = 0.0
+    g.leaving = 0
+    g.released = false
+    g.ready = true
+}
+
+fn title(g: Game) -> str { "E${g.episode}M${g.map}" }
+
+fn paint(mut g: Game, mut fb: [u32], input: u32) {
     let now: doom.render.Eye = eye_of(g.world)
     let k: f64 = std.f64.min(g.spare / TIC, 1.0)
     let eye: doom.render.Eye = now
@@ -50,8 +67,44 @@ fn advance(mut g: Game, mut fb: [u32], keys: u32, turn: f64, dt: f64) -> u32 {
         eye.y = std.f64.lerp(g.last.y, now.y, k)
         eye.z = std.f64.lerp(g.last.z, now.z, k)
     }
-    doom.render.frame(mut g.rend, g.level, g.gfx, mut fb, eye, g.world.tic)
-    g.world.exit
+    let glow: i32 = g.world.p.powers[0]
+    let goggles: i32 = g.world.p.powers[3]
+    // The last few seconds of a power flicker as a warning.
+    let fixed: u64 = if glow > 128 || glow & 8 != 0 { 32 } else if goggles > 128 || goggles & 8 != 0 { 1 } else { 0 }
+    if input & MAP != 0 {
+        let name: str = title(g)
+        doom.hud.automap(g.gfx, mut fb, g.level, g.rend.seen, g.world.p, eye, name)
+    } else {
+        doom.render.frame(mut g.rend, g.level, g.gfx, mut fb, g.world.actors, eye, g.world.tic, k, fixed)
+        let light: i32 = g.level.sectors[g.level.sector_at(g.world.p.x, g.world.p.y)].light
+        doom.hud.weapon(g.gfx, mut fb, g.world, light, fixed)
+        doom.hud.tint(mut fb, g.world.p)
+    }
+    doom.hud.status(g.gfx, mut fb, g.world.p, g.world.tic)
+    doom.hud.message(g.gfx, mut fb, g.world.p)
+}
+
+fn advance(mut g: Game, mut fb: [u32], input: u32, turn: f64, dt: f64) -> u32 {
+    if !g.ready { return 0 }
+    if g.leaving != 0 {
+        let name: str = title(g)
+        doom.hud.tally(g.gfx, mut fb, g.world, name)
+        let pressed: bool = input & (doom.play.USE | doom.play.FIRE) != 0
+        if !pressed { g.released = true }
+        return if pressed && g.released { g.leaving } else { 0 }
+    }
+    if !g.world.p.dead { g.world.p.angle += turn }
+    // After a long pause (a hidden tab), don't replay all of it.
+    g.spare += std.f64.min(dt, 0.25)
+    while g.spare >= TIC && g.world.exit == 0 {
+        g.spare -= TIC
+        g.last = eye_of(g.world)
+        doom.play.step(mut g.world, mut g.level, mut g.gfx, g.wad, input)
+    }
+    paint(mut g, mut fb, input)
+    if g.world.exit == 3 { return 3 }
+    g.leaving = g.world.exit
+    0
 }
 
 /// Opens a WAD. Returns the game's handle, or 0 if the bytes aren't a WAD.
@@ -65,28 +118,37 @@ pub fn doom_new(data: [u8]) -> u64 {
         light_max: 0, light_min: 0, busy: false,
     })
     level.leaves.push(doom.level.Leaf { first: 0, count: 0, sector: 0 })
-    let world = doom.play.World.new(level)
+    let world = doom.play.World.new(level, 1, .None)
+    let synth = doom.music.Synth.new(w)
     std.hot.box_new(Game {
         wad: move w
         gfx: move gfx
         level: move level
         world: move world
         rend: doom.render.Rend.new()
+        synth: move synth
+        episode: 1
+        map: 1
         spare: 0.0
         last: doom.render.Eye { x: 0.0, y: 0.0, z: 0.0, angle: 0.0 }
         ready: false
+        leaving: 0
+        released: false
+        saved: ""
     })
 }
 
-/// Loads a map and puts the player at its start. Returns 0 if the WAD doesn't have it.
+/// Loads a map and puts the player at its start. Skill is 0 easy, 1 medium or 2 hard; with `keep`,
+/// the player brings along weapons, ammo and health. Returns 0 if the WAD doesn't have the map.
 @export("doom_map")
-pub fn doom_map(h: u64, episode: u32, map: u32) -> u32 {
+pub fn doom_map(h: u64, episode: u32, map: u32, skill: u32, keep: u32) -> u32 {
     std.hot.with_box_mut<Game, u32>(h) { mut g =>
-        if enter(mut g, episode.to_u64(), map.to_u64()) { 1 } else { 0 }
+        if enter(mut g, episode.to_u64(), map.to_u64(), std.num.min(skill, 2), keep != 0) { 1 } else { 0 }
     }
 }
 
-/// Runs `dt` seconds and paints a 640x400 RGBA frame. Returns 1 or 2 once the player exits.
+/// Runs `dt` seconds and paints a 640x400 RGBA frame. `keys` holds the held inputs and, in bits 8 to
+/// 11, a weapon key. Returns 1 or 2 to move on from a finished map, or 3 to restart it.
 @export("doom_frame")
 pub fn doom_frame(h: u64, mut fb: [u32], keys: u32, turn: f64, dt: f64) -> u32 {
     // Out of the box and back: a closure may not write to the caller's buffer.
@@ -96,7 +158,9 @@ pub fn doom_frame(h: u64, mut fb: [u32], keys: u32, turn: f64, dt: f64) -> u32 {
     out
 }
 
-/// Player state for tests: 0 x, 1 y, 2 z, 3 angle, 4 floor, 5 sectors moving.
+/// Player state for tests: 0 x, 1 y, 2 z, 3 angle, 4 floor, 5 sectors moving,
+/// 6 health, 7 living monsters, 8 kills, 9 items, 10 keys, 11 weapon, 12 ammo in use, 13 tally showing,
+/// 14 episode, 15 map, 16 skill, 17 message showing.
 @export("doom_peek")
 pub fn doom_peek(h: u64, what: u32) -> f64 {
     std.hot.with_box<Game, f64>(h) { g =>
@@ -106,7 +170,26 @@ pub fn doom_peek(h: u64, what: u32) -> f64 {
             2 => g.world.p.z,
             3 => g.world.p.angle,
             4 => g.world.p.floor,
-            _ => g.world.movers.len().to_f64(),
+            5 => g.world.movers.len().to_f64(),
+            6 => g.world.p.hp.to_f64(),
+            7 => {
+                let n: f64 = 0.0
+                for a in g.world.actors { if a.shoot && !a.gone && a.kind != doom.monsters.BARREL { n += 1.0 } }
+                n
+            }
+            8 => g.world.p.kills.to_f64(),
+            9 => g.world.p.items.to_f64(),
+            10 => g.world.p.keys.to_f64(),
+            11 => g.world.p.arm.weapon.to_f64(),
+            12 => {
+                let slot: u64 = doom.arms.ammo_of(g.world.p.arm.weapon)
+                if slot < 4 { g.world.p.ammo[slot].to_f64() } else { 0.0 }
+            }
+            13 => g.leaving.to_f64(),
+            14 => g.episode.to_f64(),
+            15 => g.map.to_f64(),
+            16 => g.world.skill.to_f64(),
+            _ => g.world.p.message_for.to_f64(),
         }
     }
 }
@@ -118,9 +201,167 @@ pub fn doom_place(h: u64, x: f64, y: f64, angle: f64) {
         g.level.start_x = x
         g.level.start_y = y
         g.level.start_angle = angle
-        g.world = doom.play.World.new(g.level)
+        g.world = doom.play.World.new(g.level, g.world.skill, .None)
         g.last = eye_of(g.world)
     }
+}
+
+/// Gives the player every weapon, key and full health, for tests.
+@export("doom_arm")
+pub fn doom_arm(h: u64) {
+    std.hot.with_box_mut<Game, ()>(h) { mut g =>
+        for i in 0..8u64 { g.world.p.owned[i] = true }
+        g.world.p.ammo[0] = 200
+        g.world.p.ammo[1] = 50
+        g.world.p.ammo[2] = 50
+        g.world.p.ammo[3] = 300
+        g.world.p.keys = 7
+        g.world.p.hp = 200
+    }
+}
+
+/// Removes every monster, for tests.
+@export("doom_calm")
+pub fn doom_calm(h: u64) {
+    std.hot.with_box_mut<Game, ()>(h) { mut g =>
+        for i in 0..g.world.actors.len() {
+            if doom.monsters.info(g.world.actors[i].kind).is_some() { g.world.actors[i].gone = true }
+        }
+    }
+}
+
+/// Takes the sounds made since the last call: lump index, volume to 255 and pan to 100 for each.
+@export("doom_noises")
+pub fn doom_noises(h: u64, mut out: [i32]) -> u32 {
+    let g: Game = std.hot.box_take<Game>(h)
+    let n: u64 = std.num.min(g.world.noises.len(), out.len() / 3)
+    for i in 0..n {
+        let s: doom.play.Noise = g.world.noises[i]
+        out[i * 3] = g.wad.find(s.name).to_i32()
+        out[i * 3 + 1] = s.volume
+        out[i * 3 + 2] = s.pan
+    }
+    g.world.noises.clear()
+    std.hot.box_put<Game>(h, move g)
+    n.to_u32()
+}
+
+/// Copies a lump into `out` and returns its full size. An index that isn't there has size 0.
+@export("doom_lump")
+pub fn doom_lump(h: u64, index: u32, mut out: [u8]) -> u32 {
+    let g: Game = std.hot.box_take<Game>(h)
+    let size: u64 = 0
+    if index.to_u64() < g.wad.lumps.len() {
+        let l: doom.wad.Lump = g.wad.lumps[index.to_u64()]
+        size = l.size
+        for i in 0..std.num.min(size, out.len()) { out[i] = g.wad.data[l.pos + i] }
+    }
+    std.hot.box_put<Game>(h, move g)
+    size.to_u32()
+}
+
+/// Starts the current map's song, to be made at `rate` samples a second.
+@export("doom_song")
+pub fn doom_song(h: u64, rate: f64) {
+    std.hot.with_box_mut<Game, ()>(h) { mut g =>
+        // The fourth episode has no songs of its own and borrows these.
+        let borrowed: [u64; 9] = [34, 32, 33, 15, 27, 24, 26, 25, 19]
+        let n: u64 = if g.episode == 4 { borrowed[g.map - 1] } else { g.episode * 10 + g.map }
+        let name: u64 = doom.wad.name_of("D_E") | ((48 + n / 10) << 24u64) | (77u64 << 32u64) | ((48 + n % 10) << 40u64)
+        g.synth.play(g.wad, name, rate)
+    }
+}
+
+/// Makes the next stretch of music, mono.
+@export("doom_music")
+pub fn doom_music(h: u64, mut out: [f32]) {
+    let g: Game = std.hot.box_take<Game>(h)
+    g.synth.fill(mut out)
+    std.hot.box_put<Game>(h, move g)
+}
+
+// ── Saved games ────────────────────────────────────────────────────────────────────────────────
+//
+// A save is lines of text: a header naming the format and map, then JSON for everything that can
+// change during play. The map's shape is read from the WAD again.
+
+const FORMAT: str = "blood-doom 1"
+
+/// Writes a save and returns its length, or 0 if there's nothing worth saving.
+@export("doom_save")
+pub fn doom_save(h: u64) -> u32 {
+    std.hot.with_box_mut<Game, u32>(h) { mut g =>
+        if !g.ready || g.world.p.dead || g.leaving != 0 { return 0 }
+        let specials: Vec<u32> = []
+        for i in 0..g.level.lines.len() { specials.push(g.level.lines[i].special) }
+        g.saved = "$FORMAT\n${g.episode}\n${g.map}\n"
+        g.saved.push(std.json.encode(g.world))
+        g.saved.push("\n")
+        g.saved.push(std.json.encode(g.level.sectors))
+        g.saved.push("\n")
+        g.saved.push(std.json.encode(g.level.sides))
+        g.saved.push("\n")
+        g.saved.push(std.json.encode(specials))
+        g.saved.push("\n")
+        g.saved.push(std.json.encode(g.rend.seen))
+        g.saved.len().to_u32()
+    }
+}
+
+/// Copies out the save that `doom_save` wrote.
+@export("doom_saved")
+pub fn doom_saved(h: u64, mut out: [u8]) {
+    let g: Game = std.hot.box_take<Game>(h)
+    let b: [u8] = g.saved
+    for i in 0..std.num.min(b.len(), out.len()) { out[i] = b[i] }
+    std.hot.box_put<Game>(h, move g)
+}
+
+fn restore(mut g: Game, data: [u8]) -> bool fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let all: str = std.bytes.to_str(data)?
+    let parts: Vec<str> = all.split("\n")
+    if parts.len() != 8 || parts[0] != FORMAT { return false }
+    let episode: u64 = std.num.parse_u64(parts[1])?
+    let map: u64 = std.num.parse_u64(parts[2])?
+    let world: doom.play.World = std.json.decode<doom.play.World>(parts[3])?
+    let sectors: Vec<doom.level.Sector> = std.json.decode<Vec<doom.level.Sector>>(parts[4])?
+    let sides: Vec<doom.level.Side> = std.json.decode<Vec<doom.level.Side>>(parts[5])?
+    let specials: Vec<u32> = std.json.decode<Vec<u32>>(parts[6])?
+    let seen: Vec<bool> = std.json.decode<Vec<bool>>(parts[7])?
+    if episode < 1 || episode > 4 || map < 1 || map > 9 { return false }
+    let .Some(m) = doom.level.load(g.wad, mut g.gfx, episode, map) else { return false }
+    let fits: bool = sectors.len() == m.sectors.len() && sides.len() == m.sides.len() && specials.len() == m.lines.len()
+        && seen.len() == m.lines.len() && world.heard.len() == m.sectors.len()
+    if !fits { return false }
+    for i in 0..sides.len() {
+        g.gfx.want_texture(g.wad, sides[i].upper)
+        g.gfx.want_texture(g.wad, sides[i].lower)
+        g.gfx.want_texture(g.wad, sides[i].mid)
+    }
+    for i in 0..specials.len() { m.lines[i].special = specials[i] }
+    m.sectors = move sectors
+    m.sides = move sides
+    g.level = move m
+    g.world = move world
+    g.world.noises.clear()
+    g.episode = episode
+    g.map = map
+    settle_in(mut g)
+    g.rend.seen = move seen
+    true
+}
+
+/// Goes back to a save. Returns 0, changing nothing, if it isn't one this version can read.
+@export("doom_restore")
+pub fn doom_restore(h: u64, data: [u8]) -> u32 {
+    let g: Game = std.hot.box_take<Game>(h)
+    let ok: bool = try { restore(mut g, data)? } catch {
+        std.json.Bad { .. } => false,
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+    std.hot.box_put<Game>(h, move g)
+    if ok { 1 } else { 0 }
 }
 
 /// Keeps the exports in the module; the page never calls it.
@@ -129,11 +370,22 @@ pub fn root(flag: u32) -> u32 {
     if flag == 0x424c_4431 {
         let d: [u8; 1] = [0u8]
         let f: [u32; 1] = [0u32]
+        let n: [i32; 1] = [0i32]
+        let o: [f32; 1] = [0.0f32]
         let h = doom_new(d)
-        let _ = doom_map(h, 1, 1)
+        let _ = doom_map(h, 1, 1, 1, 0)
         let _ = doom_frame(h, mut f, 0, 0.0, 0.0)
         let _ = doom_peek(h, 0)
         doom_place(h, 0.0, 0.0, 0.0)
+        doom_arm(h)
+        doom_calm(h)
+        let _ = doom_noises(h, mut n)
+        let _ = doom_lump(h, 0, mut d)
+        doom_song(h, 44100.0)
+        doom_music(h, mut o)
+        let _ = doom_save(h)
+        doom_saved(h, mut d)
+        let _ = doom_restore(h, d)
     }
     0x424c_4431
 }

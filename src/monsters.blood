@@ -1,0 +1,196 @@
+/// Tables: what each monster, projectile and effect is made of, and its frames.
+namespace doom.monsters
+
+pub const IMP_BALL: i32 = 10001
+pub const CACO_BALL: i32 = 10002
+pub const BARON_BALL: i32 = 10003
+pub const ROCKET: i32 = 10004
+pub const PLASMA: i32 = 10005
+pub const BFG_BALL: i32 = 10006
+pub const PUFF: i32 = 10010
+pub const BLOOD: i32 = 10011
+pub const FOG: i32 = 10012
+pub const BFG_GLOW: i32 = 10013
+
+pub const ZOMBIE: i32 = 3004
+pub const SERGEANT: i32 = 9
+pub const IMP: i32 = 3001
+pub const DEMON: i32 = 3002
+pub const SPECTRE: i32 = 58
+pub const SKULL: i32 = 3006
+pub const CACO: i32 = 3005
+pub const BARON: i32 = 3003
+pub const CYBER: i32 = 16
+pub const SPIDER: i32 = 7
+pub const BARREL: i32 = 2035
+
+@derive(Copy)
+pub struct Info {
+    sprite: u64
+    hp: i32
+    speed: f64
+    radius: f64
+    height: f64
+    /// Chance in 256 that a hit makes it flinch.
+    pain: u32
+    mass: f64
+    /// Tics per walking frame, and how many frames it walks through.
+    pace: u64
+    stride: u64
+    fly: bool
+    bites: bool
+    shoots: bool
+}
+
+/// A frame to show, how long for, and what happens when it appears. `tics` 0 ends a sequence.
+@derive(Copy)
+pub struct Step { frame: u64, tics: u64, act: u32 }
+
+pub const FACE: u32 = 1
+pub const FIRE: u32 = 2
+
+fn mon(s: str, hp: i32, speed: f64, radius: f64, height: f64, pain: u32, mass: f64, pace: u64, bites: bool, shoots: bool) -> Option<Info> {
+    .Some(Info {
+        sprite: doom.wad.name_of(s), hp: hp, speed: speed, radius: radius, height: height, pain: pain,
+        mass: mass, pace: pace, stride: 4, fly: false, bites: bites, shoots: shoots,
+    })
+}
+
+pub fn info(kind: i32) -> Option<Info> {
+    match kind {
+        3004 => mon("POSS", 20, 8.0, 20.0, 56.0, 200, 100.0, 4, false, true),
+        9 => mon("SPOS", 30, 8.0, 20.0, 56.0, 170, 100.0, 3, false, true),
+        3001 => mon("TROO", 60, 8.0, 20.0, 56.0, 200, 100.0, 3, true, true),
+        3002 | 58 => mon("SARG", 150, 10.0, 30.0, 56.0, 180, 400.0, 2, true, false),
+        3003 => mon("BOSS", 1000, 8.0, 24.0, 64.0, 50, 1000.0, 3, true, true),
+        16 => mon("CYBR", 4000, 16.0, 40.0, 110.0, 20, 1000.0, 3, false, true),
+        7 => mon("SPID", 3000, 12.0, 128.0, 100.0, 40, 1000.0, 3, false, true),
+        3006 => .Some(Info {
+            sprite: doom.wad.name_of("SKUL"), hp: 100, speed: 8.0, radius: 16.0, height: 56.0, pain: 256,
+            mass: 50.0, pace: 6, stride: 2, fly: true, bites: false, shoots: true,
+        }),
+        3005 => .Some(Info {
+            sprite: doom.wad.name_of("HEAD"), hp: 400, speed: 8.0, radius: 31.0, height: 56.0, pain: 128,
+            mass: 400.0, pace: 3, stride: 1, fly: true, bites: true, shoots: true,
+        }),
+        _ => .None,
+    }
+}
+
+fn st(frame: u64, tics: u64, act: u32) -> Step { Step { frame: frame, tics: tics, act: act } }
+
+fn seq(s: [Step], i: u64) -> Step { if i < s.len() { s[i] } else { st(0, 0, 0) } }
+
+pub fn attack(kind: i32, i: u64) -> Step {
+    match kind {
+        3004 => seq([st(4, 10, FACE), st(5, 8, FIRE), st(4, 8, 0)], i),
+        9 => seq([st(4, 10, FACE), st(5, 10, FIRE), st(4, 10, 0)], i),
+        3001 => seq([st(4, 8, FACE), st(5, 8, FACE), st(6, 6, FIRE)], i),
+        3002 | 58 => seq([st(4, 8, FACE), st(5, 8, FACE), st(6, 8, FIRE)], i),
+        3003 => seq([st(4, 8, FACE), st(5, 8, FACE), st(6, 8, FIRE)], i),
+        3005 => seq([st(1, 5, FACE), st(2, 5, FACE), st(3, 5, FIRE)], i),
+        3006 => seq([st(2, 10, FACE), st(3, 4, FIRE)], i),
+        16 => seq([st(4, 6, FACE), st(5, 12, FIRE), st(4, 12, FACE), st(5, 12, FIRE), st(4, 12, FACE), st(5, 12, FIRE)], i),
+        7 => if i == 0 { st(0, 20, FACE) } else if i < 25 { st(6 + i % 2, 4, FIRE) } else { st(0, 0, 0) },
+        _ => st(0, 0, 0),
+    }
+}
+
+/// The flinching frame.
+pub fn pain(kind: i32) -> Step {
+    match kind {
+        3004 | 9 => st(6, 6, 0),
+        3001 | 3002 | 58 | 3003 => st(7, 4, 0),
+        3006 => st(4, 6, 0),
+        3005 => st(4, 12, 0),
+        16 => st(6, 10, 0),
+        _ => st(8, 6, 0),
+    }
+}
+
+fn run(first: u64, count: u64, tics: u64, i: u64) -> Step { if i < count { st(first + i, tics, 0) } else { st(0, 0, 0) } }
+
+pub fn has_gibs(kind: i32) -> bool { kind == ZOMBIE || kind == SERGEANT || kind == IMP }
+
+pub fn death(kind: i32, gibs: bool, i: u64) -> Step {
+    match kind {
+        3004 | 9 => if gibs { run(12, 9, 5, i) } else { run(7, 5, 5, i) },
+        3001 => if gibs { run(13, 8, 5, i) } else { run(8, 5, 7, i) },
+        3002 | 58 => run(8, 6, 6, i),
+        3003 => run(8, 7, 8, i),
+        3005 => run(6, 6, 8, i),
+        3006 => run(5, 6, 6, i),
+        16 => run(7, 9, 10, i),
+        7 => run(9, 10, 10, i),
+        _ => run(0, 5, 6, i),
+    }
+}
+
+/// Sounds: 0 waking, 1 flinching, 2 dying, 3 roaming.
+pub fn voice(kind: i32, what: u32, roll: u32) -> str {
+    match what {
+        0 => match kind {
+            3004 | 9 => if roll % 3 == 0 { "DSPOSIT1" } else if roll % 3 == 1 { "DSPOSIT2" } else { "DSPOSIT3" },
+            3001 => if roll % 2 == 0 { "DSBGSIT1" } else { "DSBGSIT2" },
+            3002 | 58 => "DSSGTSIT",
+            3003 => "DSBRSSIT",
+            3005 => "DSCACSIT",
+            16 => "DSCYBSIT",
+            7 => "DSSPISIT",
+            _ => "",
+        },
+        1 => match kind {
+            3004 | 9 | 3001 => "DSPOPAIN",
+            _ => "DSDMPAIN",
+        },
+        2 => match kind {
+            3004 | 9 => if roll % 3 == 0 { "DSPODTH1" } else if roll % 3 == 1 { "DSPODTH2" } else { "DSPODTH3" },
+            3001 => if roll % 2 == 0 { "DSBGDTH1" } else { "DSBGDTH2" },
+            3002 | 58 => "DSSGTDTH",
+            3003 => "DSBRSDTH",
+            3005 => "DSCACDTH",
+            3006 => "DSFIRXPL",
+            16 => "DSCYBDTH",
+            7 => "DSSPIDTH",
+            _ => "DSBAREXP",
+        },
+        _ => match kind {
+            3004 | 9 => "DSPOSACT",
+            3001 => "DSBGACT",
+            _ => "DSDMACT",
+        },
+    }
+}
+
+@derive(Copy)
+pub struct Ball { sprite: u64, speed: f64, damage: i32, radius: f64, bright: bool }
+
+pub fn ball(kind: i32) -> Ball {
+    match kind {
+        10001 => Ball { sprite: doom.wad.name_of("BAL1"), speed: 10.0, damage: 3, radius: 6.0, bright: true },
+        10002 => Ball { sprite: doom.wad.name_of("BAL2"), speed: 10.0, damage: 5, radius: 6.0, bright: true },
+        10003 => Ball { sprite: doom.wad.name_of("BAL7"), speed: 15.0, damage: 8, radius: 6.0, bright: true },
+        10004 => Ball { sprite: doom.wad.name_of("MISL"), speed: 20.0, damage: 20, radius: 11.0, bright: true },
+        10005 => Ball { sprite: doom.wad.name_of("PLSS"), speed: 25.0, damage: 5, radius: 13.0, bright: true },
+        _ => Ball { sprite: doom.wad.name_of("BFS1"), speed: 25.0, damage: 100, radius: 13.0, bright: true },
+    }
+}
+
+@derive(Copy)
+pub struct Fx { sprite: u64, step: Step }
+
+/// Puffs, blood, fog, and what projectiles turn into when they hit.
+pub fn effect(kind: i32, i: u64) -> Fx {
+    match kind {
+        10001 => Fx { sprite: doom.wad.name_of("BAL1"), step: run(2, 3, 6, i) },
+        10002 => Fx { sprite: doom.wad.name_of("BAL2"), step: run(2, 3, 6, i) },
+        10003 => Fx { sprite: doom.wad.name_of("BAL7"), step: run(2, 3, 6, i) },
+        10004 => Fx { sprite: doom.wad.name_of("MISL"), step: run(1, 3, 6, i) },
+        10005 => Fx { sprite: doom.wad.name_of("PLSE"), step: run(0, 5, 4, i) },
+        10006 => Fx { sprite: doom.wad.name_of("BFE1"), step: run(0, 6, 8, i) },
+        10010 => Fx { sprite: doom.wad.name_of("PUFF"), step: run(0, 4, 4, i) },
+        10011 => Fx { sprite: doom.wad.name_of("BLUD"), step: if i < 3 { st(2 - i, 8, 0) } else { st(0, 0, 0) } },
+        10012 => Fx { sprite: doom.wad.name_of("TFOG"), step: run(0, 10, 6, i) },
+        _ => Fx { sprite: doom.wad.name_of("BFE2"), step: run(0, 4, 8, i) },
+    }
+}

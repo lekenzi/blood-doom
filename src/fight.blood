@@ -1,0 +1,1167 @@
+/// Everything that lives in a map besides the player: monsters, barrels, projectiles, effects,
+/// items and scenery, and the damage they do each other.
+namespace doom.fight
+
+/// Actor states.
+pub const IDLE: u32 = 0
+pub const WALK: u32 = 1
+pub const ATTACK: u32 = 2
+pub const PAIN: u32 = 3
+pub const DYING: u32 = 4
+pub const DEAD: u32 = 5
+pub const PROP: u32 = 6
+pub const SHOT: u32 = 7
+pub const EFFECT: u32 = 8
+pub const CHARGING: u32 = 9
+
+/// Who: nobody, the player, or actor `k` as `k + 2`.
+pub const NOBODY: u64 = 0
+pub const PLAYER: u64 = 1
+
+const NO_DIR: u64 = 8
+const MELEE: f64 = 60.0
+/// How steeply shots can climb or drop to reach a target.
+const TILT: f64 = 0.625
+
+@derive(Copy, std.Json)
+pub struct Actor {
+    kind: i32
+    x: f64
+    y: f64
+    z: f64
+    /// Where it was a tic ago, to draw it moving smoothly.
+    ox: f64
+    oy: f64
+    oz: f64
+    mx: f64
+    my: f64
+    mz: f64
+    angle: f64
+    radius: f64
+    height: f64
+    floor: f64
+    ceil: f64
+    sector: u64
+    hp: i32
+    state: u32
+    step: u64
+    timer: u64
+    sprite: u64
+    frame: u64
+    /// Frames to cycle through, for scenery and items.
+    cycle: u64
+    bright: bool
+    hang: f64
+    solid: bool
+    /// Can be shot.
+    shoot: bool
+    item: bool
+    dropped: bool
+    fly: bool
+    deaf: bool
+    gibs: bool
+    gone: bool
+    foe: u64
+    owner: u64
+    dir: u64
+    moves: i32
+    react: i32
+    grudge: i32
+    just_hit: bool
+    just_shot: bool
+}
+
+fn blank(kind: i32, x: f64, y: f64, z: f64) -> Actor {
+    Actor {
+        kind: kind, x: x, y: y, z: z, ox: x, oy: y, oz: z, mx: 0.0, my: 0.0, mz: 0.0, angle: 0.0,
+        radius: 20.0, height: 16.0, floor: z, ceil: z + 128.0, sector: 0, hp: 0, state: PROP, step: 0, timer: 0,
+        sprite: 0, frame: 0, cycle: 1, bright: false, hang: 0.0, solid: false, shoot: false, item: false,
+        dropped: false, fly: false, deaf: false, gibs: false, gone: false, foe: NOBODY, owner: NOBODY,
+        dir: NO_DIR, moves: 0, react: 8, grudge: 0, just_hit: false, just_shot: false,
+    }
+}
+
+/// Adds an actor, reusing the place of one that's gone.
+fn add(mut w: doom.play.World, a: Actor) -> u64 {
+    for i in 0..w.actors.len() {
+        let old: Actor = w.actors[i]
+        if old.gone && (old.state == EFFECT || old.state == SHOT) {
+            w.actors[i] = a
+            return i
+        }
+    }
+    w.actors.push(a)
+    w.actors.len() - 1
+}
+
+/// Fills a new world with the map's things.
+pub fn populate(mut w: doom.play.World, m: doom.level.Level) {
+    let bit: u32 = 1u32 << w.skill
+    for i in 0..m.things.len() {
+        let t: doom.level.Spawn = m.things[i]
+        if t.flags & bit == 0 { continue }
+        let a: Actor = blank(t.what, t.x, t.y, 0.0)
+        a.angle = t.angle
+        a.sector = t.sector
+        a.deaf = t.flags & 8 != 0
+        if doom.monsters.info(t.what) is .Some(n) {
+            a.sprite = n.sprite
+            a.hp = n.hp
+            a.radius = n.radius
+            a.height = n.height
+            a.fly = n.fly
+            a.solid = true
+            a.shoot = true
+            a.state = IDLE
+            a.timer = (doom.play.random(mut w) % 10 + 1).to_u64()
+            w.all_kills += 1
+        } else if t.what == doom.monsters.BARREL {
+            a.sprite = doom.wad.name_of("BAR1")
+            a.cycle = 2
+            a.hp = 20
+            a.radius = 10.0
+            a.height = 42.0
+            a.solid = true
+            a.shoot = true
+        } else if doom.things.kind(t.what) is .Some(k) {
+            a.sprite = k.sprite
+            a.frame = k.frame
+            a.cycle = k.count
+            a.bright = k.bright
+            a.hang = k.hang
+            a.item = doom.things.is_item(t.what)
+            if k.radius > 0.0 {
+                a.solid = true
+                a.radius = k.radius
+                a.height = if k.hang > 0.0 { k.hang } else { 16.0 }
+            }
+            if doom.things.counts(t.what) { w.all_items += 1 }
+        } else {
+            continue
+        }
+        place(mut a, m)
+        a.z = if a.hang > 0.0 { a.ceil - a.hang } else { a.floor }
+        a.oz = a.z
+        w.actors.push(a)
+    }
+}
+
+fn place(mut a: Actor, m: doom.level.Level) {
+    a.sector = m.sector_at(a.x, a.y)
+    let s: doom.play.Spot = doom.play.spot(m, a.x, a.y, a.radius, doom.play.PERSON)
+    if s.ok && a.solid {
+        a.floor = s.floor
+        a.ceil = s.ceil
+    } else {
+        a.floor = m.sectors[a.sector].floor
+        a.ceil = m.sectors[a.sector].ceil
+    }
+}
+
+/// Keeps everyone on floors that are moving.
+pub fn settle(mut w: doom.play.World, m: doom.level.Level) {
+    for i in 0..w.actors.len() {
+        let a: Actor = w.actors[i]
+        if a.gone || a.state == SHOT || a.state == EFFECT { continue }
+        let stood: bool = a.z <= a.floor
+        place(mut a, m)
+        if a.hang > 0.0 {
+            a.z = a.ceil - a.hang
+        } else if a.z < a.floor || stood && !a.fly && a.floor > a.z - 9.0 {
+            a.z = a.floor
+        }
+        w.actors[i] = a
+    }
+}
+
+/// A teleport flash.
+pub fn flash(mut w: doom.play.World, x: f64, y: f64, z: f64) {
+    let _ = spark(mut w, doom.monsters.FOG, x, y, z)
+    doom.play.noise(mut w, "DSTELEPT", x, y)
+}
+
+fn spark(mut w: doom.play.World, kind: i32, x: f64, y: f64, z: f64) -> u64 {
+    let a: Actor = blank(kind, x, y, z)
+    let fx: doom.monsters.Fx = doom.monsters.effect(kind, 0)
+    a.state = EFFECT
+    a.sprite = fx.sprite
+    a.frame = fx.step.frame
+    a.timer = fx.step.tics
+    a.bright = kind != doom.monsters.BLOOD
+    a.mz = if kind == doom.monsters.PUFF { 1.0 } else { 0.0 }
+    add(mut w, a)
+}
+
+/// Random from -255 to 255, likelier near 0.
+pub fn wobble(mut w: doom.play.World) -> f64 {
+    let a: f64 = doom.play.random(mut w).to_f64()
+    a - doom.play.random(mut w).to_f64()
+}
+
+// ── Seeing and being in the way ────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+struct Mark { x: f64, y: f64, z: f64, height: f64, radius: f64, alive: bool }
+
+fn mark(w: doom.play.World, who: u64) -> Mark {
+    if who == PLAYER {
+        return Mark { x: w.p.x, y: w.p.y, z: w.p.z, height: doom.play.HEIGHT, radius: doom.play.RADIUS, alive: !w.p.dead }
+    }
+    if who == NOBODY || who - 2 >= w.actors.len() {
+        return Mark { x: 0.0, y: 0.0, z: 0.0, height: 0.0, radius: 0.0, alive: false }
+    }
+    let a: Actor = w.actors[who - 2]
+    Mark { x: a.x, y: a.y, z: a.z, height: a.height, radius: a.radius, alive: a.shoot && !a.gone }
+}
+
+/// Who a box at (x, y) would bump into. Someone already overlapping may move away.
+pub fn in_way(w: doom.play.World, me: u64, x: f64, y: f64, from_x: f64, from_y: f64, r: f64) -> u64 {
+    if me != PLAYER && !w.p.dead {
+        let reach: f64 = r + doom.play.RADIUS
+        if (w.p.x - x).abs() < reach && (w.p.y - y).abs() < reach {
+            if std.f64.hypot(w.p.x - x, w.p.y - y) < std.f64.hypot(w.p.x - from_x, w.p.y - from_y) { return PLAYER }
+        }
+    }
+    for i in 0..w.actors.len() {
+        if !w.actors[i].solid || w.actors[i].gone || i + 2 == me { continue }
+        let reach: f64 = r + w.actors[i].radius
+        let dx: f64 = w.actors[i].x - x
+        let dy: f64 = w.actors[i].y - y
+        if dx.abs() >= reach || dy.abs() >= reach { continue }
+        if std.f64.hypot(dx, dy) < std.f64.hypot(w.actors[i].x - from_x, w.actors[i].y - from_y) { return i + 2 }
+    }
+    NOBODY
+}
+
+/// How far along (dx, dy) from (x, y) line `l` is crossed, 0 to 1, or 2 if it isn't.
+@inline
+fn meets(l: doom.level.Line, x: f64, y: f64, dx: f64, dy: f64) -> f64 {
+    let ox: f64 = l.x1 - x
+    let oy: f64 = l.y1 - y
+    let a: f64 = dx * oy - dy * ox
+    let b: f64 = a + dx * l.dy - dy * l.dx
+    // Both ends on one side of the ray.
+    if a > 0.0 && b > 0.0 || a < 0.0 && b < 0.0 || a == b { return 2.0 }
+    let t: f64 = (ox * l.dy - oy * l.dx) / (dx * l.dy - dy * l.dx)
+    if t < 0.0 || t > 1.0 { 2.0 } else { t }
+}
+
+@derive(Copy)
+struct Window { lo: f64, hi: f64 }
+
+/// The slopes from (x, y, z) that get through to (tx, ty), narrowed from `lo..hi`.
+fn window(m: doom.level.Level, x: f64, y: f64, z: f64, tx: f64, ty: f64, lo: f64, hi: f64) -> Window {
+    let dx: f64 = tx - x
+    let dy: f64 = ty - y
+    let far: f64 = std.f64.max(std.f64.hypot(dx, dy), 1.0)
+    let v = Window { lo: lo, hi: hi }
+    for i in 0..m.lines.len() {
+        let t: f64 = meets(m.lines[i], x, y, dx, dy)
+        if t > 1.0 { continue }
+        let fs: u64 = m.lines[i].fs
+        let bs: u64 = m.lines[i].bs
+        if fs == doom.level.NONE || bs == doom.level.NONE { return Window { lo: 1.0, hi: 0.0 } }
+        let d: f64 = std.f64.max(t * far, 0.1)
+        let floor: f64 = std.f64.max(m.sectors[fs].floor, m.sectors[bs].floor)
+        let ceil: f64 = std.f64.min(m.sectors[fs].ceil, m.sectors[bs].ceil)
+        v.lo = std.f64.max(v.lo, (floor - z) / d)
+        v.hi = std.f64.min(v.hi, (ceil - z) / d)
+        if v.lo >= v.hi { return v }
+    }
+    v
+}
+
+fn sees(m: doom.level.Level, x: f64, y: f64, eye: f64, t: Mark) -> bool {
+    let far: f64 = std.f64.max(std.f64.hypot(t.x - x, t.y - y), 1.0)
+    let v: Window = window(m, x, y, eye, t.x, t.y, (t.z - eye) / far, (t.z + t.height - eye) / far)
+    v.lo < v.hi
+}
+
+fn turn_to(from: f64, to: f64) -> f64 {
+    let d: f64 = (to - from) / std.f64.TAU
+    (d - (d + 0.5).floor()) * std.f64.TAU
+}
+
+// ── Noise ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Spreads the sound of the player's gun. It gets past one sound-blocking line, not two.
+pub fn alarm(mut w: doom.play.World, m: doom.level.Level) {
+    if w.alarm > w.tic { return }
+    w.alarm = w.tic + 10
+    // 2 heard clearly, 1 heard through a sound block.
+    let reach: Vec<u32> = Vec.filled<u32>(m.sectors.len(), 0u32)
+    reach[m.sector_at(w.p.x, w.p.y)] = 2
+    let more: bool = true
+    while more {
+        more = false
+        for i in 0..m.lines.len() {
+            let fs: u64 = m.lines[i].fs
+            let bs: u64 = m.lines[i].bs
+            if fs == doom.level.NONE || bs == doom.level.NONE || fs == bs { continue }
+            let a: u32 = reach[fs]
+            let b: u32 = reach[bs]
+            if a == b { continue }
+            let from: u32 = std.num.max(a, b)
+            let to: u64 = if a < b { fs } else { bs }
+            let left: u32 = if m.lines[i].flags & 64 != 0 { from - 1 } else { from }
+            if left <= reach[to] { continue }
+            let floor: f64 = std.f64.max(m.sectors[fs].floor, m.sectors[bs].floor)
+            let ceil: f64 = std.f64.min(m.sectors[fs].ceil, m.sectors[bs].ceil)
+            if ceil <= floor { continue }
+            reach[to] = left
+            more = true
+        }
+    }
+    for i in 0..reach.len() { if reach[i] > 0 { w.heard[i] = true } }
+}
+
+// ── Damage ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Hurts `who`. (fx, fy) is where the blow came from; `push` knocks them away from it.
+pub fn hurt(mut w: doom.play.World, mut m: doom.level.Level, who: u64, amount: i32, fx: f64, fy: f64, push: bool, by: u64) {
+    if who == NOBODY { return }
+    if who == PLAYER {
+        hurt_player(mut w, amount, fx, fy, push)
+        return
+    }
+    let i: u64 = who - 2
+    let a: Actor = w.actors[i]
+    if !a.shoot || a.gone { return }
+    let mass: f64 = 100.0
+    let pain: u32 = 0
+    let info: Option<doom.monsters.Info> = doom.monsters.info(a.kind)
+    if info is .Some(n) {
+        mass = n.mass
+        pain = n.pain
+    }
+    if a.state == CHARGING {
+        a.mx = 0.0
+        a.my = 0.0
+        a.mz = 0.0
+    }
+    if push {
+        let far: f64 = std.f64.hypot(a.x - fx, a.y - fy)
+        if far > 0.0 {
+            let thrust: f64 = std.f64.min(amount.to_f64() * 12.5 / mass, 30.0)
+            a.mx += (a.x - fx) / far * thrust
+            a.my += (a.y - fy) / far * thrust
+        }
+    }
+    a.hp -= amount
+    if a.hp <= 0 {
+        w.actors[i] = a
+        kill(mut w, mut m, i, by)
+        return
+    }
+    if a.kind == doom.monsters.BARREL {
+        w.actors[i] = a
+        return
+    }
+    a.react = 0
+    if a.state == CHARGING { a.state = WALK }
+    if doom.play.random(mut w) < pain {
+        a.just_hit = true
+        a.state = PAIN
+        a.frame = doom.monsters.pain(a.kind).frame
+        a.timer = doom.monsters.pain(a.kind).tics
+        doom.play.noise(mut w, doom.monsters.voice(a.kind, 1, 0), a.x, a.y)
+    } else if a.state == IDLE {
+        a.state = WALK
+        a.timer = 1
+    }
+    // Turn on whoever did it, unless still busy with someone else.
+    if a.grudge <= 0 && by != NOBODY && by != who {
+        a.foe = by
+        a.grudge = 100
+    }
+    w.actors[i] = a
+}
+
+fn hurt_player(mut w: doom.play.World, amount: i32, fx: f64, fy: f64, push: bool) {
+    if w.p.dead { return }
+    let n: i32 = if w.skill == 0 { (amount + 1) / 2 } else { amount }
+    if w.p.powers[0] > 0 && n < 1000 { return }
+    if push {
+        let far: f64 = std.f64.hypot(w.p.x - fx, w.p.y - fy)
+        if far > 0.0 {
+            let thrust: f64 = std.f64.min(n.to_f64() * 0.125, 30.0)
+            w.p.mx += (w.p.x - fx) / far * thrust
+            w.p.my += (w.p.y - fy) / far * thrust
+        }
+    }
+    if w.p.armor_kind > 0 {
+        let saved: i32 = std.num.min(if w.p.armor_kind == 1 { n / 3 } else { n / 2 }, w.p.armor)
+        w.p.armor -= saved
+        n -= saved
+        if w.p.armor <= 0 { w.p.armor_kind = 0 }
+    }
+    w.p.hp = std.num.max(w.p.hp - n, 0)
+    w.p.hurt = std.num.min(w.p.hurt + n, 100)
+    if w.p.hp == 0 {
+        w.p.dead = true
+        w.p.arm.flash = 0
+        doom.play.noise(mut w, "DSPLDETH", w.p.x, w.p.y)
+    } else {
+        doom.play.noise(mut w, "DSPLPAIN", w.p.x, w.p.y)
+    }
+}
+
+fn kill(mut w: doom.play.World, mut m: doom.level.Level, i: u64, by: u64) {
+    let a: Actor = w.actors[i]
+    a.solid = false
+    a.shoot = false
+    a.state = DYING
+    a.step = 0
+    a.fly = false
+    if a.kind == doom.monsters.BARREL {
+        a.sprite = doom.wad.name_of("BEXP")
+        a.bright = true
+        a.cycle = 1
+        a.owner = by
+        a.frame = 0
+        a.timer = 5
+        w.actors[i] = a
+        return
+    }
+    let full: i32 = 0
+    if doom.monsters.info(a.kind) is .Some(n) { full = n.hp }
+    a.gibs = doom.monsters.has_gibs(a.kind) && a.hp < 0 - full
+    let first: doom.monsters.Step = doom.monsters.death(a.kind, a.gibs, 0)
+    a.frame = first.frame
+    a.timer = first.tics
+    w.actors[i] = a
+    w.p.kills += 1
+    let roll: u32 = doom.play.random(mut w)
+    doom.play.noise(mut w, if a.gibs { "DSSLOP" } else { doom.monsters.voice(a.kind, 2, roll) }, a.x, a.y)
+    let drop: i32 = if a.kind == doom.monsters.ZOMBIE { 2007 } else if a.kind == doom.monsters.SERGEANT { 2001 } else { 0 }
+    if drop != 0 {
+        if doom.things.kind(drop) is .Some(k) {
+            let d: Actor = blank(drop, a.x, a.y, a.floor)
+            d.sprite = k.sprite
+            d.item = true
+            d.dropped = true
+            d.sector = a.sector
+            d.floor = a.floor
+            d.ceil = a.ceil
+            let _ = add(mut w, d)
+        }
+    }
+    last_boss(mut w, mut m, a.kind)
+}
+
+/// The final fights: when the last of a boss is dead, the way out opens.
+fn last_boss(mut w: doom.play.World, mut m: doom.level.Level, kind: i32) {
+    if m.boss != kind { return }
+    for i in 0..w.actors.len() {
+        if w.actors[i].kind == kind && w.actors[i].hp > 0 && !w.actors[i].gone { return }
+    }
+    match m.boss_act {
+        0 => w.exit = 1,
+        n => { let _ = doom.play.act(mut w, mut m, n, 666, doom.level.NONE) }
+    }
+}
+
+/// An explosion: full force up close, fading to nothing at `force` units.
+fn blast(mut w: doom.play.World, mut m: doom.level.Level, x: f64, y: f64, z: f64, force: i32, by: u64) {
+    let count: u64 = w.actors.len()
+    for who in 1..(count + 2) {
+        let t: Mark = mark(w, who)
+        if !t.alive { continue }
+        // The two biggest bosses shrug off explosions.
+        if who > 1 && (w.actors[who - 2].kind == doom.monsters.CYBER || w.actors[who - 2].kind == doom.monsters.SPIDER) { continue }
+        let far: f64 = std.f64.max(std.f64.max((t.x - x).abs(), (t.y - y).abs()) - t.radius, 0.0)
+        if far >= force.to_f64() { continue }
+        if !sees(m, x, y, z + 6.0, t) { continue }
+        hurt(mut w, mut m, who, force - far.to_i32(), x, y, true, by)
+    }
+}
+
+/// Clears a teleporter's landing spot the hard way.
+pub fn telefrag(mut w: doom.play.World, mut m: doom.level.Level, x: f64, y: f64) {
+    for i in 0..w.actors.len() {
+        let a: Actor = w.actors[i]
+        let reach: f64 = a.radius + doom.play.RADIUS
+        if a.shoot && !a.gone && (a.x - x).abs() < reach && (a.y - y).abs() < reach {
+            hurt(mut w, mut m, i + 2, 10000, x, y, false, PLAYER)
+        }
+    }
+}
+
+// ── Shooting ───────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+struct Aim { who: u64, slope: f64 }
+
+/// The nearest thing to shoot along `angle`, looking up and down for it.
+fn aim(w: doom.play.World, m: doom.level.Level, x: f64, y: f64, z: f64, angle: f64, range: f64) -> Aim {
+    let c: f64 = angle.cos()
+    let s: f64 = angle.sin()
+    let best: f64 = range
+    let out = Aim { who: NOBODY, slope: 0.0 }
+    for i in 0..w.actors.len() {
+        if !w.actors[i].shoot || w.actors[i].gone { continue }
+        let a: Actor = w.actors[i]
+        let dx: f64 = a.x - x
+        let dy: f64 = a.y - y
+        let along: f64 = dx * c + dy * s
+        if along <= 0.0 || along >= best || (dx * s - dy * c).abs() > a.radius { continue }
+        let lo: f64 = std.f64.max((a.z - z) / along, 0.0 - TILT)
+        let hi: f64 = std.f64.min((a.z + a.height - z) / along, TILT)
+        if lo >= hi { continue }
+        let v: Window = window(m, x, y, z, x + c * along, y + s * along, lo, hi)
+        if v.lo >= v.hi { continue }
+        best = along
+        out = Aim { who: i + 2, slope: (v.lo + v.hi) / 2.0 }
+    }
+    out
+}
+
+/// The player's aim, trying a little to each side when there's nothing dead ahead.
+fn player_aim(w: doom.play.World, m: doom.level.Level, range: f64) -> (Aim, f64) {
+    let z: f64 = w.p.z + 36.0
+    let nudge: f64 = std.f64.TAU / 64.0
+    let tries: [f64; 3] = [0.0, nudge, 0.0 - nudge]
+    for k in tries {
+        let a: Aim = aim(w, m, w.p.x, w.p.y, z, w.p.angle + k, range)
+        if a.who != NOBODY { return (a, w.p.angle + k) }
+    }
+    (Aim { who: NOBODY, slope: 0.0 }, w.p.angle)
+}
+
+/// Fires one bullet or blow. Returns who it hit.
+fn ray(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, by: u64, x: f64, y: f64, z: f64, angle: f64, range: f64, slope: f64, damage: i32) -> u64 {
+    let c: f64 = angle.cos()
+    let s: f64 = angle.sin()
+    let dx: f64 = c * range
+    let dy: f64 = s * range
+    let wall: f64 = 1.0
+    let struck: u64 = doom.wad.NONE
+    for i in 0..m.lines.len() {
+        let t: f64 = meets(m.lines[i], x, y, dx, dy)
+        if t >= wall { continue }
+        let fs: u64 = m.lines[i].fs
+        let bs: u64 = m.lines[i].bs
+        if fs != doom.level.NONE && bs != doom.level.NONE {
+            let h: f64 = z + slope * range * t
+            let floor: f64 = std.f64.max(m.sectors[fs].floor, m.sectors[bs].floor)
+            let ceil: f64 = std.f64.min(m.sectors[fs].ceil, m.sectors[bs].ceil)
+            if h > floor && h < ceil { continue }
+        }
+        wall = t
+        struck = i
+    }
+    let near: f64 = wall * range
+    let who: u64 = NOBODY
+    if by != PLAYER && !w.p.dead {
+        let along: f64 = (w.p.x - x) * c + (w.p.y - y) * s
+        let h: f64 = z + slope * along
+        if along > 0.0 && along < near && ((w.p.x - x) * s - (w.p.y - y) * c).abs() <= doom.play.RADIUS
+            && h >= w.p.z && h <= w.p.z + doom.play.HEIGHT {
+            near = along
+            who = PLAYER
+        }
+    }
+    for i in 0..w.actors.len() {
+        if !w.actors[i].shoot || w.actors[i].gone || i + 2 == by { continue }
+        let a: Actor = w.actors[i]
+        let along: f64 = (a.x - x) * c + (a.y - y) * s
+        if along <= 0.0 || along >= near || ((a.x - x) * s - (a.y - y) * c).abs() > a.radius { continue }
+        let h: f64 = z + slope * along
+        if h < a.z || h > a.z + a.height { continue }
+        near = along
+        who = i + 2
+    }
+    // Lines that react to gunfire, up to where the shot stopped.
+    if range > 100.0 {
+        for k in 0..m.hot.len() {
+            let i: u64 = m.hot[k]
+            let n: u32 = m.lines[i].special
+            if n != 24 && n != 46 && n != 47 { continue }
+            if meets(m.lines[i], x, y, dx, dy) * range <= near + 0.01 { doom.play.shot_line(mut w, mut m, mut g, wad, i, by == PLAYER) }
+        }
+    }
+    let at: f64 = std.f64.max(near - 4.0, 0.0)
+    let px: f64 = x + c * at
+    let py: f64 = y + s * at
+    let pz: f64 = z + slope * at
+    if who == NOBODY {
+        if struck == doom.wad.NONE { return NOBODY }
+        // Shots into the sky leave no mark.
+        let l: doom.level.Line = m.lines[struck]
+        let sky: bool = l.fs != doom.level.NONE && m.sectors[l.fs].ceil_pic == g.sky_flat
+        if sky && pz > m.sectors[l.fs].ceil { return NOBODY }
+        if sky && l.bs != doom.level.NONE && m.sectors[l.bs].ceil_pic == g.sky_flat && pz > m.sectors[l.bs].ceil { return NOBODY }
+        let _ = spark(mut w, doom.monsters.PUFF, px, py, pz + wobble(mut w) / 64.0)
+        return NOBODY
+    }
+    let bleeds: bool = who == PLAYER || w.actors[who - 2].kind != doom.monsters.BARREL
+    let _ = spark(mut w, if bleeds { doom.monsters.BLOOD } else { doom.monsters.PUFF }, px, py, pz + wobble(mut w) / 64.0)
+    hurt(mut w, mut m, who, damage, x, y, true, by)
+    who
+}
+
+/// The player's bullets. The first shot of a burst goes straight.
+pub fn player_shot(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, pellets: u64, spread: bool) {
+    let slope: f64 = player_aim(w, m, 1024.0).0.slope
+    for _ in 0..pellets {
+        let damage: i32 = (doom.play.random(mut w) % 3 + 1).to_i32() * 5
+        let off: f64 = if spread { wobble(mut w) * std.f64.TAU / 16384.0 } else { 0.0 }
+        let _ = ray(mut w, mut m, mut g, wad, PLAYER, w.p.x, w.p.y, w.p.z + 36.0, w.p.angle + off, 2048.0, slope, damage)
+    }
+}
+
+/// A punch or a saw cut. True if it connected.
+pub fn swing(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, angle: f64, reach: f64, damage: i32) -> bool {
+    // Reach is to the near edge, so allow for how wide the target is.
+    let a: Aim = aim(w, m, w.p.x, w.p.y, w.p.z + 36.0, angle, reach + 24.0)
+    let hit: u64 = ray(mut w, mut m, mut g, wad, PLAYER, w.p.x, w.p.y, w.p.z + 36.0, angle, reach + 24.0, a.slope, damage)
+    if hit < 2 { return false }
+    let t: Mark = mark(w, hit)
+    w.p.angle += turn_to(w.p.angle, (t.y - w.p.y).atan2(t.x - w.p.x))
+    true
+}
+
+pub fn player_ball(mut w: doom.play.World, m: doom.level.Level, kind: i32) {
+    let (a, angle) = player_aim(w, m, 1024.0)
+    launch(mut w, kind, PLAYER, w.p.x, w.p.y, w.p.z + 32.0, angle, a.slope)
+}
+
+fn launch(mut w: doom.play.World, kind: i32, by: u64, x: f64, y: f64, z: f64, angle: f64, slope: f64) {
+    let b: doom.monsters.Ball = doom.monsters.ball(kind)
+    let a: Actor = blank(kind, x, y, z)
+    a.state = SHOT
+    a.angle = angle
+    a.mx = angle.cos() * b.speed
+    a.my = angle.sin() * b.speed
+    a.mz = slope * b.speed
+    a.radius = b.radius
+    a.height = 8.0
+    a.sprite = b.sprite
+    a.bright = b.bright
+    a.cycle = if kind == doom.monsters.ROCKET { 1 } else { 2 }
+    a.owner = by
+    let _ = add(mut w, a)
+    let name: str = match kind {
+        10004 => "DSRLAUNC",
+        10005 => "DSPLASMA",
+        10006 => "",
+        _ => "DSFIRSHT",
+    }
+    doom.play.noise(mut w, name, x, y)
+}
+
+fn fly(mut w: doom.play.World, mut m: doom.level.Level, g: doom.gfx.Gfx, i: u64) {
+    let a: Actor = w.actors[i]
+    let hops: u64 = 4
+    for _ in 0..hops {
+        let nx: f64 = a.x + a.mx / hops.to_f64()
+        let ny: f64 = a.y + a.my / hops.to_f64()
+        let nz: f64 = a.z + a.mz / hops.to_f64()
+        let hit: u64 = NOBODY
+        for who in 1..(w.actors.len() + 2) {
+            if who == a.owner || who == i + 2 { continue }
+            if who > 1 && (w.actors[who - 2].gone || !w.actors[who - 2].solid) { continue }
+            if who == 1 && w.p.dead { continue }
+            let t: Mark = mark(w, who)
+            let reach: f64 = t.radius + a.radius
+            if (t.x - nx).abs() >= reach || (t.y - ny).abs() >= reach { continue }
+            if nz > t.z + t.height || nz + a.height < t.z { continue }
+            hit = who
+            break
+        }
+        if hit != NOBODY {
+            // Monsters don't hurt their own kind.
+            let kin: bool = hit > 1 && a.owner > 1 && w.actors[hit - 2].kind == w.actors[a.owner - 2].kind
+            let damage: i32 = doom.monsters.ball(a.kind).damage * (doom.play.random(mut w) % 8 + 1).to_i32()
+            w.actors[i] = a
+            if !kin { hurt(mut w, mut m, hit, damage, a.x, a.y, true, a.owner) }
+            burst(mut w, mut m, i)
+            return
+        }
+        let s: doom.play.Spot = doom.play.spot(m, nx, ny, a.radius, doom.play.MISSILE)
+        if !s.ok || nz < s.floor || nz + a.height > s.ceil {
+            // Into the sky: gone without a bang.
+            let up: doom.level.Sector = m.sectors[m.sector_at(a.x, a.y)]
+            let sky: bool = up.ceil_pic == g.sky_flat && nz + a.height > up.ceil
+            if !sky && s.line != doom.wad.NONE {
+                let bs: u64 = m.lines[s.line].bs
+                sky = bs != doom.level.NONE && m.sectors[bs].ceil_pic == g.sky_flat && nz + a.height > m.sectors[bs].ceil
+            }
+            w.actors[i] = a
+            if sky { w.actors[i].gone = true } else { burst(mut w, mut m, i) }
+            return
+        }
+        a.x = nx
+        a.y = ny
+        a.z = nz
+        a.floor = s.floor
+        a.ceil = s.ceil
+    }
+    a.sector = m.sector_at(a.x, a.y)
+    a.frame = w.tic / 4 % a.cycle
+    w.actors[i] = a
+}
+
+/// A projectile goes off where it is.
+fn burst(mut w: doom.play.World, mut m: doom.level.Level, i: u64) {
+    let a: Actor = w.actors[i]
+    let fx: doom.monsters.Fx = doom.monsters.effect(a.kind, 0)
+    a.state = EFFECT
+    a.step = 0
+    a.sprite = fx.sprite
+    a.frame = fx.step.frame
+    a.timer = fx.step.tics
+    a.mx = 0.0
+    a.my = 0.0
+    a.mz = 0.0
+    a.cycle = 1
+    w.actors[i] = a
+    doom.play.noise(mut w, if a.kind == doom.monsters.ROCKET { "DSBAREXP" } else if a.kind == doom.monsters.BFG_BALL { "DSRXPLOD" } else { "DSFIRXPL" }, a.x, a.y)
+    if a.kind == doom.monsters.ROCKET { blast(mut w, mut m, a.x, a.y, a.z, 128, a.owner) }
+}
+
+/// The big gun's second hit: forty rays fanned out from the player.
+fn glare(mut w: doom.play.World, mut m: doom.level.Level, angle: f64) {
+    for k in 0..40u64 {
+        let at: f64 = angle + (k.to_f64() / 40.0 - 0.5) * std.f64.HALF_PI
+        let a: Aim = aim(w, m, w.p.x, w.p.y, w.p.z + 36.0, at, 1024.0)
+        if a.who < 2 { continue }
+        let t: Mark = mark(w, a.who)
+        let _ = spark(mut w, doom.monsters.BFG_GLOW, t.x, t.y, t.z + t.height / 4.0)
+        let damage: i32 = 0
+        for _ in 0..15u64 { damage += (doom.play.random(mut w) % 8 + 1).to_i32() }
+        hurt(mut w, mut m, a.who, damage, w.p.x, w.p.y, true, PLAYER)
+    }
+}
+
+// ── Monsters ───────────────────────────────────────────────────────────────────────────────────
+
+fn dir_x(d: u64) -> f64 { (d.to_f64() * std.f64.PI / 4.0).cos() }
+
+fn dir_y(d: u64) -> f64 { (d.to_f64() * std.f64.PI / 4.0).sin() }
+
+/// Moves actor `i` to (x, y) if it fits. Monsters won't step off high ledges.
+fn try_step(mut w: doom.play.World, mut m: doom.level.Level, i: u64, x: f64, y: f64) -> bool {
+    let a: Actor = w.actors[i]
+    let living: bool = a.state < DYING || a.state == CHARGING
+    let s: doom.play.Spot = doom.play.spot(m, x, y, a.radius, if living { doom.play.MONSTER } else { doom.play.PERSON })
+    if !s.ok || s.floor - a.z > 24.0 { return false }
+    if living && (s.ceil - s.floor < a.height || s.ceil - a.z < a.height) { return false }
+    if living && !a.fly && s.floor - s.drop > 24.0 { return false }
+    if a.solid && in_way(w, i + 2, x, y, a.x, a.y, a.radius) != NOBODY { return false }
+    let ox: f64 = a.x
+    let oy: f64 = a.y
+    a.x = x
+    a.y = y
+    a.floor = s.floor
+    a.ceil = s.ceil
+    a.sector = m.sector_at(x, y)
+    w.actors[i] = a
+    if !living { return true }
+    for k in 0..m.hot.len() {
+        let l: doom.level.Line = m.lines[m.hot[k]]
+        // Monsters only work teleporters, lifts and one kind of door.
+        if !(l.special == 97 || l.special == 125 || l.special == 126 || l.special == 39 || l.special == 88 || l.special == 10 || l.special == 4) { continue }
+        if !doom.play.touches(l, x, y, a.radius) { continue }
+        let was: bool = doom.level.on_right(ox, oy, l.x1, l.y1, l.dx, l.dy)
+        if was == doom.level.on_right(x, y, l.x1, l.y1, l.dx, l.dy) { continue }
+        if l.special == 4 || l.special == 10 || l.special == 88 {
+            if doom.play.act(mut w, mut m, l.special, l.tag, l.fs) && l.special != 88 { m.lines[m.hot[k]].special = 0 }
+        } else if was {
+            let to: u64 = doom.play.destination(m, l.tag)
+            if to == doom.wad.NONE { continue }
+            let t: doom.level.Spawn = m.exits[to]
+            if in_way(w, i + 2, t.x, t.y, 99999.0, 99999.0, a.radius) != NOBODY { continue }
+            flash(mut w, x, y, a.z)
+            w.actors[i].x = t.x
+            w.actors[i].y = t.y
+            w.actors[i].ox = t.x
+            w.actors[i].oy = t.y
+            w.actors[i].angle = t.angle
+            place(mut w.actors[i], m)
+            w.actors[i].z = w.actors[i].floor
+            w.actors[i].oz = w.actors[i].z
+            flash(mut w, t.x, t.y, w.actors[i].z)
+            if l.special == 39 || l.special == 125 { m.lines[m.hot[k]].special = 0 }
+            return true
+        }
+    }
+    true
+}
+
+/// One stride in the direction it's heading, opening a door if that's what's in the way.
+fn stride(mut w: doom.play.World, mut m: doom.level.Level, i: u64, speed: f64) -> bool {
+    let a: Actor = w.actors[i]
+    if a.dir == NO_DIR { return false }
+    let x: f64 = a.x + dir_x(a.dir) * speed
+    let y: f64 = a.y + dir_y(a.dir) * speed
+    if try_step(mut w, mut m, i, x, y) {
+        if !a.fly && w.actors[i].z - w.actors[i].floor <= 24.0 { w.actors[i].z = w.actors[i].floor }
+        return true
+    }
+    if a.fly {
+        // Rise or sink towards an opening it could get through.
+        let s: doom.play.Spot = doom.play.spot(m, x, y, a.radius, doom.play.MONSTER)
+        if s.ok && s.ceil - s.floor >= a.height && (a.z < s.floor || a.z + a.height > s.ceil) {
+            w.actors[i].z += if a.z < s.floor { 4.0 } else { -4.0 }
+            return true
+        }
+    }
+    for k in 0..m.hot.len() {
+        let l: doom.level.Line = m.lines[m.hot[k]]
+        if l.special != 1 || l.flags & 32 != 0 || l.bs == doom.level.NONE { continue }
+        if !doom.play.touches(l, x, y, a.radius) || m.sectors[l.bs].busy { continue }
+        if m.sectors[l.bs].ceil - m.sectors[l.bs].floor >= a.height { continue }
+        doom.play.open_door(mut w, mut m, l.bs, 2.0, 150)
+        w.actors[i].dir = NO_DIR
+        return true
+    }
+    false
+}
+
+fn head(mut w: doom.play.World, mut m: doom.level.Level, i: u64, dir: u64, speed: f64) -> bool {
+    w.actors[i].dir = dir
+    if !stride(mut w, mut m, i, speed) { return false }
+    w.actors[i].moves = (doom.play.random(mut w) & 15).to_i32()
+    true
+}
+
+/// Picks a new way to go, roughly towards its foe.
+fn choose_way(mut w: doom.play.World, mut m: doom.level.Level, i: u64, speed: f64) {
+    let a: Actor = w.actors[i]
+    let t: Mark = mark(w, a.foe)
+    let back: u64 = if a.dir == NO_DIR { NO_DIR } else { (a.dir + 4) % 8 }
+    let dx: f64 = t.x - a.x
+    let dy: f64 = t.y - a.y
+    let first: u64 = if dx > 10.0 { 0 } else if dx < -10.0 { 4 } else { NO_DIR }
+    let second: u64 = if dy < -10.0 { 6 } else if dy > 10.0 { 2 } else { NO_DIR }
+    if first != NO_DIR && second != NO_DIR {
+        let slant: u64 = if dy < 0.0 { if dx > 0.0 { 7 } else { 5 } } else if dx > 0.0 { 1 } else { 3 }
+        if slant != back && head(mut w, mut m, i, slant, speed) { return }
+    }
+    if doom.play.random(mut w) > 200 || dy.abs() > dx.abs() {
+        let swap: u64 = first
+        first = second
+        second = swap
+    }
+    if first != NO_DIR && first != back && head(mut w, mut m, i, first, speed) { return }
+    if second != NO_DIR && second != back && head(mut w, mut m, i, second, speed) { return }
+    if a.dir != NO_DIR && head(mut w, mut m, i, a.dir, speed) { return }
+    let flip: bool = doom.play.random(mut w) & 1 != 0
+    for k in 0..8u64 {
+        let d: u64 = if flip { 7 - k } else { k }
+        if d != back && head(mut w, mut m, i, d, speed) { return }
+    }
+    if back != NO_DIR && head(mut w, mut m, i, back, speed) { return }
+    w.actors[i].dir = NO_DIR
+}
+
+fn wake(mut w: doom.play.World, i: u64) {
+    w.actors[i].foe = PLAYER
+    w.actors[i].state = WALK
+    w.actors[i].timer = 1
+    w.actors[i].step = 0
+    let roll: u32 = doom.play.random(mut w)
+    doom.play.noise(mut w, doom.monsters.voice(w.actors[i].kind, 0, roll), w.actors[i].x, w.actors[i].y)
+}
+
+fn look(mut w: doom.play.World, m: doom.level.Level, i: u64) {
+    if w.p.dead { return }
+    let a: Actor = w.actors[i]
+    let t: Mark = mark(w, PLAYER)
+    let heard: bool = w.heard[a.sector]
+    if heard && !a.deaf {
+        wake(mut w, i)
+        return
+    }
+    let dx: f64 = t.x - a.x
+    let dy: f64 = t.y - a.y
+    // Only what's in front of it, unless the player is right there or has been heard.
+    if !heard && turn_to(a.angle, dy.atan2(dx)).abs() > std.f64.HALF_PI && std.f64.hypot(dx, dy) > 64.0 { return }
+    if sees(m, a.x, a.y, a.z + a.height * 0.75, t) { wake(mut w, i) }
+}
+
+fn attack(mut w: doom.play.World, i: u64) {
+    let s: doom.monsters.Step = doom.monsters.attack(w.actors[i].kind, 0)
+    w.actors[i].state = ATTACK
+    w.actors[i].step = 0
+    w.actors[i].frame = s.frame
+    w.actors[i].timer = s.tics
+    if w.actors[i].kind == doom.monsters.DEMON || w.actors[i].kind == doom.monsters.SPECTRE {
+        doom.play.noise(mut w, "DSSGTATK", w.actors[i].x, w.actors[i].y)
+    }
+    face(mut w, i)
+}
+
+fn face(mut w: doom.play.World, i: u64) {
+    let t: Mark = mark(w, w.actors[i].foe)
+    let to: f64 = (t.y - w.actors[i].y).atan2(t.x - w.actors[i].x)
+    // The player's invisibility spoils its aim.
+    let blur: f64 = if w.actors[i].foe == PLAYER && w.p.powers[1] > 0 { wobble(mut w) * std.f64.TAU / 2048.0 } else { 0.0 }
+    w.actors[i].angle = to + blur
+}
+
+fn may_shoot(mut w: doom.play.World, i: u64, far: f64, n: doom.monsters.Info) -> bool {
+    let a: Actor = w.actors[i]
+    if a.just_hit {
+        w.actors[i].just_hit = false
+        return true
+    }
+    if a.react > 0 { return false }
+    let d: f64 = far - 64.0
+    if !n.bites { d -= 128.0 }
+    if a.kind == doom.monsters.CYBER || a.kind == doom.monsters.SPIDER || a.kind == doom.monsters.SKULL { d = d / 2.0 }
+    let most: f64 = if a.kind == doom.monsters.CYBER { 160.0 } else { 200.0 }
+    doom.play.random(mut w).to_f64() >= std.f64.min(d, most)
+}
+
+fn chase(mut w: doom.play.World, mut m: doom.level.Level, i: u64, n: doom.monsters.Info) {
+    if w.actors[i].react > 0 { w.actors[i].react -= 1 }
+    if w.actors[i].grudge > 0 { w.actors[i].grudge -= 1 }
+    if w.actors[i].dir != NO_DIR {
+        // Swing round an eighth at a time.
+        let off: f64 = turn_to(w.actors[i].angle, w.actors[i].dir.to_f64() * std.f64.PI / 4.0)
+        let most: f64 = std.f64.PI / 4.0
+        w.actors[i].angle += std.f64.clamp(off, 0.0 - most, most)
+    }
+    let a: Actor = w.actors[i]
+    let t: Mark = mark(w, a.foe)
+    if !t.alive {
+        if a.foe != PLAYER && !w.p.dead {
+            w.actors[i].foe = PLAYER
+            w.actors[i].grudge = 0
+        } else {
+            w.actors[i].state = IDLE
+            w.actors[i].timer = 10
+            w.actors[i].foe = NOBODY
+        }
+        return
+    }
+    if a.just_shot {
+        w.actors[i].just_shot = false
+        choose_way(mut w, mut m, i, n.speed)
+        return
+    }
+    let far: f64 = std.f64.hypot(t.x - a.x, t.y - a.y)
+    let eye: f64 = a.z + a.height * 0.75
+    if n.bites && far < MELEE + t.radius - 16.0 + 4.0 && sees(m, a.x, a.y, eye, t) {
+        attack(mut w, i)
+        return
+    }
+    if n.shoots && a.moves <= 0 && sees(m, a.x, a.y, eye, t) && may_shoot(mut w, i, far, n) {
+        attack(mut w, i)
+        w.actors[i].just_shot = true
+        return
+    }
+    w.actors[i].moves -= 1
+    if w.actors[i].moves < 0 || !stride(mut w, mut m, i, n.speed) { choose_way(mut w, mut m, i, n.speed) }
+    if doom.play.random(mut w) < 3 { doom.play.noise(mut w, doom.monsters.voice(a.kind, 3, 0), a.x, a.y) }
+}
+
+/// The moment an attack lands or a shot leaves.
+fn strike(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, i: u64) {
+    let a: Actor = w.actors[i]
+    let t: Mark = mark(w, a.foe)
+    if !t.alive { return }
+    face(mut w, i)
+    let angle: f64 = w.actors[i].angle
+    let far: f64 = std.f64.max(std.f64.hypot(t.x - a.x, t.y - a.y), 1.0)
+    let close: bool = far < MELEE + t.radius - 16.0 + 8.0 && sees(m, a.x, a.y, a.z + a.height * 0.75, t)
+    let me: u64 = i + 2
+    match a.kind {
+        3004 | 9 | 7 => {
+            doom.play.noise(mut w, if a.kind == doom.monsters.ZOMBIE { "DSPISTOL" } else { "DSSHOTGN" }, a.x, a.y)
+            let slope: f64 = (t.z + t.height / 2.0 - a.z - a.height / 2.0 - 8.0) / far
+            for _ in 0..(if a.kind == doom.monsters.ZOMBIE { 1u64 } else { 3u64 }) {
+                let damage: i32 = (doom.play.random(mut w) % 5 + 1).to_i32() * 3
+                let off: f64 = wobble(mut w) * std.f64.TAU / 4096.0
+                let _ = ray(mut w, mut m, mut g, wad, me, a.x, a.y, a.z + a.height / 2.0 + 8.0, angle + off, 2048.0, slope, damage)
+            }
+        }
+        3002 | 58 => { if close { hurt(mut w, mut m, a.foe, (doom.play.random(mut w) % 10 + 1).to_i32() * 4, a.x, a.y, true, me) } }
+        3006 => {
+            doom.play.noise(mut w, "DSSKLATK", a.x, a.y)
+            w.actors[i].state = CHARGING
+            w.actors[i].mx = angle.cos() * 20.0
+            w.actors[i].my = angle.sin() * 20.0
+            w.actors[i].mz = (t.z + t.height / 2.0 - a.z) / std.f64.max(far / 20.0, 1.0)
+        }
+        _ => {
+            if close && a.kind != doom.monsters.CYBER {
+                let damage: i32 = match a.kind {
+                    3001 => (doom.play.random(mut w) % 8 + 1).to_i32() * 3,
+                    3005 => (doom.play.random(mut w) % 6 + 1).to_i32() * 10,
+                    _ => (doom.play.random(mut w) % 8 + 1).to_i32() * 10,
+                }
+                if a.kind != doom.monsters.CACO { doom.play.noise(mut w, "DSCLAW", a.x, a.y) }
+                hurt(mut w, mut m, a.foe, damage, a.x, a.y, true, me)
+                return
+            }
+            let kind: i32 = match a.kind {
+                3001 => doom.monsters.IMP_BALL,
+                3005 => doom.monsters.CACO_BALL,
+                3003 => doom.monsters.BARON_BALL,
+                _ => doom.monsters.ROCKET,
+            }
+            launch(mut w, kind, me, a.x, a.y, a.z + 32.0, angle, (t.z - a.z) / far)
+        }
+    }
+}
+
+/// A flying skull on the attack: straight ahead until it hits something.
+fn ram(mut w: doom.play.World, mut m: doom.level.Level, i: u64) {
+    for _ in 0..2u64 {
+        let a: Actor = w.actors[i]
+        let x: f64 = a.x + a.mx / 2.0
+        let y: f64 = a.y + a.my / 2.0
+        let who: u64 = in_way(w, i + 2, x, y, a.x, a.y, a.radius)
+        let t: Mark = mark(w, who)
+        let level: bool = who != NOBODY && a.z <= t.z + t.height && a.z + a.height >= t.z
+        if !level && try_step(mut w, mut m, i, x, y) {
+            w.actors[i].z = std.f64.clamp(a.z + a.mz / 2.0, w.actors[i].floor, std.f64.max(w.actors[i].ceil - a.height, w.actors[i].floor))
+            continue
+        }
+        w.actors[i].mx = 0.0
+        w.actors[i].my = 0.0
+        w.actors[i].mz = 0.0
+        w.actors[i].state = WALK
+        w.actors[i].timer = 6
+        if level { hurt(mut w, mut m, who, (doom.play.random(mut w) % 8 + 1).to_i32() * 3, a.x, a.y, true, i + 2) }
+        return
+    }
+}
+
+/// Knockback, gravity, and hovering for those that fly.
+fn drift(mut w: doom.play.World, mut m: doom.level.Level, i: u64) {
+    if w.actors[i].mx != 0.0 || w.actors[i].my != 0.0 {
+        let mx: f64 = std.f64.clamp(w.actors[i].mx, -15.0, 15.0)
+        let my: f64 = std.f64.clamp(w.actors[i].my, -15.0, 15.0)
+        if !try_step(mut w, mut m, i, w.actors[i].x + mx, w.actors[i].y + my) {
+            mx = 0.0
+            my = 0.0
+        }
+        let still: bool = mx.abs() < 0.0625 && my.abs() < 0.0625
+        w.actors[i].mx = if still { 0.0 } else { mx * 0.90625 }
+        w.actors[i].my = if still { 0.0 } else { my * 0.90625 }
+    }
+    let a: Actor = w.actors[i]
+    if a.fly {
+        if a.state != WALK { return }
+        let t: Mark = mark(w, a.foe)
+        if !t.alive { return }
+        let gap: f64 = t.z + t.height / 2.0 - a.z - a.height / 2.0
+        let near: bool = std.f64.hypot(t.x - a.x, t.y - a.y) < gap.abs() * 3.0
+        if near { a.z += std.f64.clamp(gap, -4.0, 4.0) }
+        w.actors[i].z = std.f64.clamp(a.z, a.floor, std.f64.max(a.ceil - a.height, a.floor))
+    } else if a.z > a.floor {
+        w.actors[i].mz -= if a.mz == 0.0 { 2.0 } else { 1.0 }
+        w.actors[i].z = std.f64.max(a.z + w.actors[i].mz, a.floor)
+    } else {
+        w.actors[i].z = a.floor
+        w.actors[i].mz = 0.0
+    }
+}
+
+fn think(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, i: u64) {
+    if w.actors[i].timer > 1 {
+        w.actors[i].timer -= 1
+        return
+    }
+    let a: Actor = w.actors[i]
+    match a.state {
+        0 => {
+            w.actors[i].timer = 10
+            w.actors[i].step += 1
+            w.actors[i].frame = w.actors[i].step % 2
+            if a.kind == doom.monsters.CACO { w.actors[i].frame = 0 }
+            look(mut w, m, i)
+        }
+        1 => {
+            let .Some(n) = doom.monsters.info(a.kind) else { return }
+            w.actors[i].timer = n.pace
+            w.actors[i].step += 1
+            w.actors[i].frame = w.actors[i].step / 2 % n.stride
+            if (a.kind == doom.monsters.CYBER || a.kind == doom.monsters.SPIDER) && w.actors[i].step % 4 == 0 {
+                doom.play.noise(mut w, if a.kind == doom.monsters.CYBER { "DSHOOF" } else { "DSMETAL" }, a.x, a.y)
+            }
+            chase(mut w, mut m, i, n)
+        }
+        2 => {
+            let s: doom.monsters.Step = doom.monsters.attack(a.kind, a.step)
+            let next: doom.monsters.Step = doom.monsters.attack(a.kind, a.step + 1)
+            // The big spider lets go as soon as it loses sight.
+            let lost: bool = a.kind == doom.monsters.SPIDER && s.act == doom.monsters.FIRE && !sees(m, a.x, a.y, a.z + a.height * 0.75, mark(w, a.foe))
+            if next.tics == 0 || lost {
+                w.actors[i].state = WALK
+                w.actors[i].step = 0
+                w.actors[i].timer = 1
+                return
+            }
+            w.actors[i].step += 1
+            w.actors[i].frame = next.frame
+            w.actors[i].timer = next.tics
+            if next.act == doom.monsters.FACE { face(mut w, i) }
+            if next.act == doom.monsters.FIRE { strike(mut w, mut m, mut g, wad, i) }
+        }
+        3 => {
+            w.actors[i].state = WALK
+            w.actors[i].timer = 1
+            if a.foe == NOBODY { w.actors[i].foe = PLAYER }
+        }
+        4 => {
+            let next: doom.monsters.Step = doom.monsters.death(a.kind, a.gibs, a.step + 1)
+            if a.kind == doom.monsters.BARREL && a.step == 2 {
+                doom.play.noise(mut w, "DSBAREXP", a.x, a.y)
+                blast(mut w, mut m, a.x, a.y, a.z, 128, a.owner)
+            }
+            if next.tics == 0 {
+                w.actors[i].state = DEAD
+                if a.kind == doom.monsters.BARREL || a.kind == doom.monsters.SKULL { w.actors[i].gone = true }
+                return
+            }
+            w.actors[i].step += 1
+            w.actors[i].frame = next.frame
+            w.actors[i].timer = next.tics
+        }
+        8 => {
+            let fx: doom.monsters.Fx = doom.monsters.effect(a.kind, a.step + 1)
+            if fx.step.tics == 0 {
+                w.actors[i].gone = true
+                return
+            }
+            w.actors[i].step += 1
+            w.actors[i].frame = fx.step.frame
+            w.actors[i].timer = fx.step.tics
+            if a.kind == doom.monsters.BFG_BALL && a.step + 1 == 2 { glare(mut w, mut m, a.angle) }
+        }
+        9 => w.actors[i].frame = 2 + w.tic / 4 % 2,
+        _ => {}
+    }
+}
+
+pub fn tick(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad) {
+    let count: u64 = w.actors.len()
+    for i in 0..count {
+        if w.actors[i].gone { continue }
+        w.actors[i].ox = w.actors[i].x
+        w.actors[i].oy = w.actors[i].y
+        w.actors[i].oz = w.actors[i].z
+        match w.actors[i].state {
+            6 => { if w.actors[i].shoot { drift(mut w, mut m, i) } }
+            7 => fly(mut w, mut m, g, i),
+            8 => {
+                w.actors[i].z += w.actors[i].mz
+                think(mut w, mut m, mut g, wad, i)
+            }
+            5 => drift(mut w, mut m, i),
+            9 => {
+                ram(mut w, mut m, i)
+                if w.actors[i].state == CHARGING { think(mut w, mut m, mut g, wad, i) }
+            }
+            _ => {
+                drift(mut w, mut m, i)
+                think(mut w, mut m, mut g, wad, i)
+            }
+        }
+    }
+}

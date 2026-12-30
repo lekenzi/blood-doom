@@ -1,0 +1,380 @@
+/// Weapons in the player's hands, and picking things up.
+namespace doom.arms
+
+const RAISING: u32 = 0
+pub const READY: u32 = 1
+const FIRING: u32 = 2
+const LOWERING: u32 = 3
+const KEEP: u64 = 99
+
+const SHOOT: u32 = 1
+const AGAIN: u32 = 2
+const FLASH: u32 = 3
+const CHARGE: u32 = 4
+
+/// What the weapon in hand is doing. `y` slides from 32 (up) to 128 (out of sight).
+@derive(Copy, std.Json)
+pub struct Arm {
+    weapon: u64
+    pending: u64
+    state: u32
+    step: u64
+    timer: u64
+    y: f64
+    /// Shots since the trigger was pressed; the first is the accurate one.
+    streak: u64
+    flash: u64
+    flash_frame: u64
+    /// The weapon key held last tic, so one press changes weapon once.
+    key: u64
+}
+
+pub fn Arm.new(weapon: u64) -> Arm {
+    Arm { weapon: weapon, pending: KEEP, state: RAISING, step: 0, timer: 0, y: 128.0, streak: 0, flash: 0, flash_frame: 0, key: 0 }
+}
+
+pub const SPRITES: [str; 8] = ["PUNG", "PISG", "SHTG", "CHGG", "MISG", "PLSG", "BFGG", "SAWG"]
+pub const FLASHES: [str; 8] = ["", "PISF", "SHTF", "CHGF", "MISF", "PLSF", "BFGF", ""]
+
+/// The ammo slot a weapon draws on; 4 for none.
+pub fn ammo_of(weapon: u64) -> u64 {
+    match weapon {
+        1 | 3 => 0,
+        2 => 1,
+        4 => 2,
+        5 | 6 => 3,
+        _ => 4,
+    }
+}
+
+fn cost(weapon: u64) -> i32 { if weapon == 6 { 40 } else { 1 } }
+
+fn loaded(p: doom.play.Player, weapon: u64) -> bool {
+    let slot: u64 = ammo_of(weapon)
+    slot == 4 || p.ammo[slot] >= cost(weapon)
+}
+
+fn st(frame: u64, tics: u64, act: u32) -> doom.monsters.Step {
+    doom.monsters.Step { frame: frame, tics: tics, act: act }
+}
+
+fn seq(s: [doom.monsters.Step], i: u64) -> doom.monsters.Step { if i < s.len() { s[i] } else { st(0, 0, 0) } }
+
+fn firing(weapon: u64, i: u64) -> doom.monsters.Step {
+    match weapon {
+        0 => seq([st(1, 4, 0), st(2, 4, SHOOT), st(3, 5, 0), st(2, 4, 0), st(1, 5, AGAIN)], i),
+        1 => seq([st(0, 4, 0), st(1, 6, SHOOT), st(2, 4, 0), st(1, 5, AGAIN)], i),
+        2 => seq([st(0, 3, 0), st(0, 7, SHOOT), st(1, 5, 0), st(2, 5, 0), st(3, 4, 0), st(2, 5, 0), st(1, 5, 0), st(0, 3, 0), st(0, 7, AGAIN)], i),
+        3 | 7 => seq([st(0, 4, SHOOT), st(1, 4, SHOOT), st(1, 1, AGAIN)], i),
+        4 => seq([st(1, 8, FLASH), st(1, 12, SHOOT), st(1, 1, AGAIN)], i),
+        5 => seq([st(0, 3, SHOOT), st(1, 20, AGAIN)], i),
+        _ => seq([st(0, 20, CHARGE), st(1, 10, FLASH), st(1, 10, SHOOT), st(1, 20, AGAIN)], i),
+    }
+}
+
+/// The frame of the weapon's own sprite to draw now.
+pub fn frame(a: Arm, tic: u64) -> u64 {
+    if a.state == FIRING { firing(a.weapon, a.step).frame } else if a.weapon == 7 { 2 + tic / 4 % 2 } else { 0 }
+}
+
+/// The best weapon there's ammo for.
+fn best(p: doom.play.Player) -> u64 {
+    if p.owned[5] && loaded(p, 5) { return 5 }
+    if p.owned[3] && loaded(p, 3) { return 3 }
+    if p.owned[2] && loaded(p, 2) { return 2 }
+    if loaded(p, 1) { return 1 }
+    if p.owned[7] { return 7 }
+    if p.owned[4] && loaded(p, 4) { return 4 }
+    if p.owned[6] && loaded(p, 6) { return 6 }
+    0
+}
+
+/// Weapon keys: 1 to 7 as in Doom, 8 for next and 9 for previous.
+fn choose(mut p: doom.play.Player, key: u64) {
+    let now: u64 = if p.arm.pending != KEEP { p.arm.pending } else { p.arm.weapon }
+    let to: u64 = now
+    if key == 1 {
+        to = if p.owned[7] && now != 7 { 7 } else { 0 }
+    } else if key <= 7 {
+        to = key - 1
+    } else {
+        // Round the ring in slot order: fist, chainsaw, pistol and up.
+        let ring: [u64; 8] = [0, 7, 1, 2, 3, 4, 5, 6]
+        let at: u64 = 0
+        for i in 0..8u64 { if ring[i] == now { at = i } }
+        for _ in 0..8u64 {
+            at = if key == 8 { (at + 1) % 8 } else { (at + 7) % 8 }
+            if p.owned[ring[at]] { break }
+        }
+        to = ring[at]
+    }
+    if p.owned[to] && to != now { p.arm.pending = to }
+}
+
+fn begin(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad) {
+    if !loaded(w.p, w.p.arm.weapon) {
+        w.p.arm.pending = best(w.p)
+        w.p.arm.state = LOWERING
+        return
+    }
+    w.p.arm.state = FIRING
+    doom.fight.alarm(mut w, m)
+    enter(mut w, mut m, mut g, wad, 0)
+}
+
+fn enter(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, i: u64) {
+    let s: doom.monsters.Step = firing(w.p.arm.weapon, i)
+    w.p.arm.step = i
+    w.p.arm.timer = s.tics
+    match s.act {
+        1 => shoot(mut w, mut m, mut g, wad),
+        3 => {
+            w.p.arm.flash = if w.p.arm.weapon == 4 { 15 } else { 17 }
+            w.p.arm.flash_frame = 0
+        }
+        4 => doom.play.noise(mut w, "DSBFG", w.p.x, w.p.y),
+        _ => {}
+    }
+}
+
+fn shoot(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad) {
+    let weapon: u64 = w.p.arm.weapon
+    let slot: u64 = ammo_of(weapon)
+    if !loaded(w.p, weapon) { return }
+    if slot < 4 { w.p.ammo[slot] -= cost(weapon) }
+    let a: f64 = w.p.angle
+    match weapon {
+        0 | 7 => {
+            let saw: bool = weapon == 7
+            let damage: i32 = (doom.play.random(mut w) % 10 + 1).to_i32() * 2
+            if !saw && w.p.berserk { damage *= 10 }
+            let aim: f64 = a + doom.fight.wobble(mut w) * std.f64.TAU / 16384.0
+            let hit: bool = doom.fight.swing(mut w, mut m, mut g, wad, aim, if saw { 65.0 } else { 64.0 }, damage)
+            let name: str = if saw { if hit { "DSSAWHIT" } else { "DSSAWFUL" } } else if hit { "DSPUNCH" } else { "" }
+            doom.play.noise(mut w, name, w.p.x, w.p.y)
+        }
+        1 | 3 => {
+            doom.play.noise(mut w, "DSPISTOL", w.p.x, w.p.y)
+            w.p.arm.flash = 6
+            w.p.arm.flash_frame = if weapon == 3 { w.p.arm.step % 2 } else { 0 }
+            doom.fight.player_shot(mut w, mut m, mut g, wad, 1, w.p.arm.streak > 0)
+        }
+        2 => {
+            doom.play.noise(mut w, "DSSHOTGN", w.p.x, w.p.y)
+            w.p.arm.flash = 7
+            w.p.arm.flash_frame = 0
+            doom.fight.player_shot(mut w, mut m, mut g, wad, 7, true)
+        }
+        4 => doom.fight.player_ball(mut w, m, doom.monsters.ROCKET),
+        5 => {
+            w.p.arm.flash = 4
+            w.p.arm.flash_frame = (doom.play.random(mut w) & 1).to_u64()
+            doom.fight.player_ball(mut w, m, doom.monsters.PLASMA)
+        }
+        _ => doom.fight.player_ball(mut w, m, doom.monsters.BFG_BALL),
+    }
+}
+
+pub fn tick(mut w: doom.play.World, mut m: doom.level.Level, mut g: doom.gfx.Gfx, wad: doom.wad.Wad, input: u32) {
+    if w.p.arm.flash > 0 {
+        w.p.arm.flash -= 1
+        // Two-part and four-part flashes step through their frames.
+        if w.p.arm.weapon == 2 && w.p.arm.flash == 3 { w.p.arm.flash_frame = 1 }
+        if w.p.arm.weapon == 6 && w.p.arm.flash == 6 { w.p.arm.flash_frame = 1 }
+        if w.p.arm.weapon == 4 { w.p.arm.flash_frame = 3 - std.num.min(w.p.arm.flash / 4, 3) }
+    }
+    if w.p.dead {
+        w.p.arm.y = std.f64.min(w.p.arm.y + 6.0, 128.0)
+        return
+    }
+    let key: u64 = ((input >> 8u32) & 15).to_u64()
+    if key > 0 && key < 10 && key != w.p.arm.key { choose(mut w.p, key) }
+    w.p.arm.key = key
+    let trigger: bool = input & doom.play.FIRE != 0
+    match w.p.arm.state {
+        0 => {
+            w.p.arm.y -= 6.0
+            if w.p.arm.y <= 32.0 {
+                w.p.arm.y = 32.0
+                w.p.arm.state = READY
+            }
+        }
+        3 => {
+            w.p.arm.y += 6.0
+            if w.p.arm.y >= 128.0 {
+                if w.p.arm.pending != KEEP { w.p.arm.weapon = w.p.arm.pending }
+                w.p.arm.pending = KEEP
+                w.p.arm.y = 128.0
+                w.p.arm.flash = 0
+                w.p.arm.state = RAISING
+                if w.p.arm.weapon == 7 { doom.play.noise(mut w, "DSSAWUP", w.p.x, w.p.y) }
+            }
+        }
+        1 => {
+            if w.p.arm.pending != KEEP {
+                w.p.arm.state = LOWERING
+            } else if trigger {
+                w.p.arm.streak = 0
+                begin(mut w, mut m, mut g, wad)
+            } else if w.p.arm.weapon == 7 && w.tic % 16 == 0 {
+                doom.play.noise(mut w, "DSSAWIDL", w.p.x, w.p.y)
+            }
+        }
+        _ => {
+            w.p.arm.timer -= 1
+            if w.p.arm.timer > 0 { return }
+            let next: u64 = w.p.arm.step + 1
+            let s: doom.monsters.Step = firing(w.p.arm.weapon, next)
+            if s.tics == 0 {
+                w.p.arm.state = READY
+            } else if s.act == AGAIN && trigger && w.p.arm.pending == KEEP {
+                w.p.arm.streak += 1
+                begin(mut w, mut m, mut g, wad)
+            } else {
+                enter(mut w, mut m, mut g, wad, next)
+            }
+        }
+    }
+}
+
+// ── Pickups ────────────────────────────────────────────────────────────────────────────────────
+
+fn limit(p: doom.play.Player, slot: u64) -> i32 {
+    let most: [i32; 4] = [200, 50, 50, 300]
+    if p.backpack { most[slot] * 2 } else { most[slot] }
+}
+
+/// False when there's no room for more.
+fn add_ammo(mut w: doom.play.World, slot: u64, count: i32) -> bool {
+    let most: i32 = limit(w.p, slot)
+    if w.p.ammo[slot] >= most { return false }
+    let n: i32 = if w.skill == 0 { count * 2 } else { count }
+    w.p.ammo[slot] = std.num.min(w.p.ammo[slot] + n, most)
+    // Out of ammo a moment ago: put a real gun back in hand.
+    if w.p.arm.weapon == 0 && w.p.arm.pending == KEEP && !w.p.berserk {
+        let to: u64 = best(w.p)
+        if to != 7 && to != 0 { w.p.arm.pending = to }
+    }
+    true
+}
+
+fn add_weapon(mut w: doom.play.World, weapon: u64, count: i32, dropped: bool) -> bool {
+    let slot: u64 = ammo_of(weapon)
+    let took: bool = if slot < 4 { add_ammo(mut w, slot, if dropped { count / 2 } else { count }) } else { false }
+    if w.p.owned[weapon] { return took }
+    w.p.owned[weapon] = true
+    w.p.arm.pending = weapon
+    true
+}
+
+fn heal(mut w: doom.play.World, count: i32, most: i32) -> bool {
+    if w.p.hp >= most { return false }
+    w.p.hp = std.num.min(w.p.hp + count, most)
+    true
+}
+
+fn wear(mut w: doom.play.World, kind: i32) -> bool {
+    if w.p.armor >= kind * 100 { return false }
+    w.p.armor = kind * 100
+    w.p.armor_kind = kind
+    true
+}
+
+fn find_key(mut w: doom.play.World, key: u32) -> bool {
+    if w.p.keys & key != 0 { return false }
+    w.p.keys = w.p.keys | key
+    true
+}
+
+fn power(mut w: doom.play.World, which: u64, tics: i32) -> bool {
+    w.p.powers[which] = tics
+    true
+}
+
+struct Taken { ok: bool, what: str, sound: str }
+
+fn took(ok: bool, what: str) -> Taken { Taken { ok: ok, what: what.clone(), sound: "DSITEMUP" } }
+
+fn gun(ok: bool, what: str) -> Taken { Taken { ok: ok, what: what.clone(), sound: "DSWPNUP" } }
+
+fn boon(ok: bool, what: str) -> Taken { Taken { ok: ok, what: what.clone(), sound: "DSGETPOW" } }
+
+fn take(mut w: doom.play.World, what: i32, dropped: bool) -> Taken {
+    let half: i32 = if dropped { 5 } else { 10 }
+    match what {
+        2007 => took(add_ammo(mut w, 0, half), "PICKED UP A CLIP"),
+        2048 => took(add_ammo(mut w, 0, 50), "PICKED UP A BOX OF BULLETS"),
+        2008 => took(add_ammo(mut w, 1, 4), "PICKED UP 4 SHOTGUN SHELLS"),
+        2049 => took(add_ammo(mut w, 1, 20), "PICKED UP A BOX OF SHELLS"),
+        2010 => took(add_ammo(mut w, 2, 1), "PICKED UP A ROCKET"),
+        2046 => took(add_ammo(mut w, 2, 5), "PICKED UP A BOX OF ROCKETS"),
+        2047 => took(add_ammo(mut w, 3, 20), "PICKED UP AN ENERGY CELL"),
+        17 => took(add_ammo(mut w, 3, 100), "PICKED UP AN ENERGY PACK"),
+        8 => {
+            w.p.backpack = true
+            let _ = add_ammo(mut w, 0, 10)
+            let _ = add_ammo(mut w, 1, 4)
+            let _ = add_ammo(mut w, 2, 1)
+            let _ = add_ammo(mut w, 3, 20)
+            took(true, "PICKED UP A BACKPACK FULL OF AMMO")
+        }
+        2001 => gun(add_weapon(mut w, 2, 8, dropped), "YOU GOT THE SHOTGUN!"),
+        2002 => gun(add_weapon(mut w, 3, 20, dropped), "YOU GOT THE CHAINGUN!"),
+        2003 => gun(add_weapon(mut w, 4, 2, dropped), "YOU GOT THE ROCKET LAUNCHER!"),
+        2004 => gun(add_weapon(mut w, 5, 40, dropped), "YOU GOT THE PLASMA RIFLE!"),
+        2006 => gun(add_weapon(mut w, 6, 40, dropped), "YOU GOT THE BIG GUN!"),
+        2005 => gun(add_weapon(mut w, 7, 0, dropped), "YOU GOT THE CHAINSAW!"),
+        2011 => took(heal(mut w, 10, 100), "PICKED UP A STIMPACK"),
+        2012 => took(heal(mut w, 25, 100), "PICKED UP A MEDIKIT"),
+        2014 => {
+            let _ = heal(mut w, 1, 200)
+            took(true, "PICKED UP A HEALTH BONUS")
+        }
+        2015 => {
+            w.p.armor = std.num.min(w.p.armor + 1, 200)
+            if w.p.armor_kind == 0 { w.p.armor_kind = 1 }
+            took(true, "PICKED UP AN ARMOR BONUS")
+        }
+        2018 => took(wear(mut w, 1), "PICKED UP THE ARMOR"),
+        2019 => took(wear(mut w, 2), "PICKED UP THE HEAVY ARMOR"),
+        2013 => {
+            let _ = heal(mut w, 100, 200)
+            boon(true, "SUPERCHARGE!")
+        }
+        2022 => boon(power(mut w, 0, 1050), "INVULNERABILITY!"),
+        2024 => boon(power(mut w, 1, 2100), "PARTIAL INVISIBILITY"),
+        2025 => boon(power(mut w, 2, 2100), "RADIATION SHIELDING SUIT"),
+        2045 => boon(power(mut w, 3, 4200), "LIGHT AMPLIFICATION VISOR"),
+        2023 => {
+            let _ = heal(mut w, 100, 100)
+            w.p.berserk = true
+            if w.p.arm.weapon != 0 { w.p.arm.pending = 0 }
+            boon(true, "BERSERK!")
+        }
+        2026 => {
+            w.p.mapped = true
+            boon(true, "COMPUTER AREA MAP")
+        }
+        5 | 40 => took(find_key(mut w, doom.play.BLUE), "PICKED UP A BLUE KEY"),
+        6 | 39 => took(find_key(mut w, doom.play.YELLOW), "PICKED UP A YELLOW KEY"),
+        13 | 38 => took(find_key(mut w, doom.play.RED), "PICKED UP A RED KEY"),
+        _ => took(false, ""),
+    }
+}
+
+/// Picks up whatever the player is touching and has room for.
+pub fn collect(mut w: doom.play.World) {
+    for i in 0..w.actors.len() {
+        if !w.actors[i].item || w.actors[i].gone { continue }
+        let a: doom.fight.Actor = w.actors[i]
+        if (a.x - w.p.x).abs() >= 36.0 || (a.y - w.p.y).abs() >= 36.0 { continue }
+        if a.z - w.p.z > doom.play.HEIGHT || a.z - w.p.z < -8.0 { continue }
+        let t: Taken = take(mut w, a.kind, a.dropped)
+        if !t.ok { continue }
+        w.actors[i].gone = true
+        if doom.things.counts(a.kind) { w.p.items += 1 }
+        w.p.glow = std.num.min(w.p.glow + 6, 24)
+        doom.play.say(mut w, t.what)
+        doom.play.noise(mut w, t.sound, w.p.x, w.p.y)
+    }
+}

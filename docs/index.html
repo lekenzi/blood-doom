@@ -5,36 +5,52 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Doom in Blood</title>
 <meta name="description" content="A Doom engine written in the Blood language, running in your browser as WebAssembly.">
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main id="stage">
   <canvas id="screen" width="640" height="400" tabindex="0" aria-label="Game view"></canvas>
   <p id="note" role="status" hidden></p>
-  <button id="use" type="button" hidden>Use</button>
-  <button id="back" type="button" hidden>Menu</button>
+  <div id="pad" hidden>
+    <button id="back" type="button">Menu</button>
+    <button id="chart" type="button">Map</button>
+    <button id="swap" type="button">Gun</button>
+    <button id="use" type="button">Use</button>
+    <button id="fire" type="button">Fire</button>
+  </div>
   <section id="menu">
     <h1>Doom in Blood</h1>
-    <p>A Doom engine written in <a href="https://github.com/anomalyco/blood">Blood</a>, running here as WebAssembly. You can explore every map; there's no fighting yet.</p>
+    <p>A Doom engine written in <a href="https://github.com/anomalyco/blood">Blood</a>, running here as WebAssembly. <a href="https://github.com/lekenzi/blood-doom">Source</a></p>
     <div class="row">
-      <label for="map">Map</label>
-      <select id="map"></select>
+      <label>Map <select id="map"></select></label>
+      <label>Skill <select id="skill"><option value="0">Easy</option><option value="1" selected>Medium</option><option value="2">Hard</option></select></label>
+    </div>
+    <div class="row">
       <button id="play" type="button" disabled>Loading</button>
+      <button id="save" type="button" disabled>Save</button>
+      <button id="load" type="button" disabled>Load</button>
     </div>
     <progress id="bar" max="1" value="0" aria-label="Loading game data"></progress>
+    <div class="row sliders">
+      <label>Sound <input id="sound" type="range" min="0" max="1" step="0.05" value="0.7"></label>
+      <label>Music <input id="music" type="range" min="0" max="1" step="0.05" value="0.5"></label>
+    </div>
     <dl class="touch">
       <div><dt>Move</dt><dd>Drag on the left half</dd></div>
       <div><dt>Look</dt><dd>Drag on the right half</dd></div>
       <div><dt>Doors, switches</dt><dd>Use button</dd></div>
     </dl>
     <dl class="keys">
-      <div><dt>Move</dt><dd>W A S D or up and down arrows</dd></div>
+      <div><dt>Move, run</dt><dd>W A S D, Shift</dd></div>
       <div><dt>Look</dt><dd>Mouse, or left and right arrows</dd></div>
-      <div><dt>Open doors, press switches</dt><dd>E or Space</dd></div>
-      <div><dt>Run</dt><dd>Shift</dd></div>
+      <div><dt>Fire</dt><dd>Mouse button or F</dd></div>
+      <div><dt>Doors, switches</dt><dd>E or Space</dd></div>
+      <div><dt>Weapons</dt><dd>1 to 7, or mouse wheel</dd></div>
+      <div><dt>Map</dt><dd>Tab or M</dd></div>
       <div><dt>Menu</dt><dd>Esc</dd></div>
     </dl>
-    <p class="fine">Maps and art are from <a href="https://freedoom.github.io">Freedoom</a> (<a href="FREEDOOM-COPYING.txt">license</a>, <a href="FREEDOOM-CREDITS.txt">credits</a>).</p>
+    <p class="fine">Maps, art, sounds and music are from <a href="https://freedoom.github.io">Freedoom</a> (<a href="FREEDOOM-COPYING.txt">license</a>, <a href="FREEDOOM-CREDITS.txt">credits</a>, <a href="FREEDOOM-CREDITS-MUSIC.txt">music credits</a>).</p>
   </section>
 </main>
 <script type="module" src="main.js"></script>

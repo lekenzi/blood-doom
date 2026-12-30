@@ -24,10 +24,10 @@ pub struct Line {
     bs: u64
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Side { xoff: f64, yoff: f64, upper: u64, lower: u64, mid: u64, sector: u64 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Sector {
     floor: f64
     ceil: f64
@@ -55,8 +55,12 @@ pub struct Bounds { top: f64, bottom: f64, left: f64, right: f64 }
 @derive(Copy)
 pub struct Node { x: f64, y: f64, dx: f64, dy: f64, rb: Bounds, lb: Bounds, right: u64, left: u64 }
 
+/// A thing as the map places it.
 @derive(Copy)
-pub struct Thing { x: f64, y: f64, angle: f64, kind: doom.things.Kind, sector: u64 }
+pub struct Spawn { x: f64, y: f64, angle: f64, what: i32, flags: u32, sector: u64 }
+
+/// Width of a cell in the line grid.
+pub const CELL: f64 = 128.0
 
 pub struct Level {
     lines: Vec<Line>
@@ -65,9 +69,21 @@ pub struct Level {
     segs: Vec<Seg>
     leaves: Vec<Leaf>
     nodes: Vec<Node>
-    things: Vec<Thing>
-    exits: Vec<Thing>
+    things: Vec<Spawn>
+    /// Teleport destinations.
+    exits: Vec<Spawn>
+    /// Lines that do something.
+    hot: Vec<u64>
+    /// Which lines pass near each cell of the map.
+    grid: Vec<Vec<u64>>
+    grid_x: f64
+    grid_y: f64
+    grid_w: i32
+    grid_h: i32
     sky: u64
+    /// The boss whose death matters here, and the special it sets off (0 ends the map).
+    boss: i32
+    boss_act: u32
     start_x: f64
     start_y: f64
     start_angle: f64
@@ -75,8 +91,8 @@ pub struct Level {
 
 pub fn empty() -> Level {
     Level {
-        lines: [], sides: [], sectors: [], segs: [], leaves: [], nodes: [], things: [], exits: [],
-        sky: 0, start_x: 0.0, start_y: 0.0, start_angle: 0.0,
+        lines: [], sides: [], sectors: [], segs: [], leaves: [], nodes: [], things: [], exits: [], hot: [], grid: [], grid_x: 0.0, grid_y: 0.0, grid_w: 0, grid_h: 0,
+        sky: 0, boss: 0, boss_act: 0, start_x: 0.0, start_y: 0.0, start_angle: 0.0,
     }
 }
 
@@ -101,6 +117,42 @@ pub fn Level.sector_at(m: Level, x: f64, y: f64) -> u64 {
         n = if on_right(x, y, k.x, k.y, k.dx, k.dy) { k.right } else { k.left }
     }
     m.leaves[n & 0x7fff].sector
+}
+
+/// The grid column or row of a coordinate, held inside the map.
+pub fn cell(v: f64, from: f64, count: i32) -> i32 {
+    let c: i32 = ((v - from) / CELL).floor().to_i32()
+    if c < 0 { 0 } else if c >= count { count - 1 } else { c }
+}
+
+fn build_grid(mut m: Level) {
+    let x1: f64 = 32768.0
+    let y1: f64 = 32768.0
+    let x2: f64 = -32768.0
+    let y2: f64 = -32768.0
+    for i in 0..m.lines.len() {
+        let l: Line = m.lines[i]
+        x1 = std.f64.min(x1, std.f64.min(l.x1, l.x1 + l.dx))
+        x2 = std.f64.max(x2, std.f64.max(l.x1, l.x1 + l.dx))
+        y1 = std.f64.min(y1, std.f64.min(l.y1, l.y1 + l.dy))
+        y2 = std.f64.max(y2, std.f64.max(l.y1, l.y1 + l.dy))
+    }
+    m.grid_x = x1
+    m.grid_y = y1
+    m.grid_w = ((x2 - x1) / CELL).to_i32() + 1
+    m.grid_h = ((y2 - y1) / CELL).to_i32() + 1
+    for _ in 0..(m.grid_w * m.grid_h).to_u64() { m.grid.push([]) }
+    for i in 0..m.lines.len() {
+        let l: Line = m.lines[i]
+        if l.special != 0 { m.hot.push(i) }
+        let cx1: i32 = cell(std.f64.min(l.x1, l.x1 + l.dx), x1, m.grid_w)
+        let cx2: i32 = cell(std.f64.max(l.x1, l.x1 + l.dx), x1, m.grid_w)
+        let cy1: i32 = cell(std.f64.min(l.y1, l.y1 + l.dy), y1, m.grid_h)
+        let cy2: i32 = cell(std.f64.max(l.y1, l.y1 + l.dy), y1, m.grid_h)
+        for cy in cy1..(cy2 + 1) {
+            for cx in cx1..(cx2 + 1) { m.grid[(cy * m.grid_w + cx).to_u64()].push(i) }
+        }
+    }
 }
 
 /// Loads episode `e` map `n`, or `.None` when the WAD doesn't have it.
@@ -226,26 +278,26 @@ pub fn load(w: doom.wad.Wad, mut g: doom.gfx.Gfx, e: u64, n: u64) -> Option<Leve
         let angle: f64 = radians(short(d, at + 4))
         let what: i32 = doom.wad.i16_at(d, at + 6)
         let flags: u32 = doom.wad.u16_at(d, at + 8)
+        let t = Spawn { x: x, y: y, angle: angle, what: what, flags: flags, sector: m.sector_at(x, y) }
         if what == 1 {
             m.start_x = x
             m.start_y = y
             m.start_angle = angle
         } else if what == 14 {
-            let none = doom.things.Kind { sprite: 0, frame: 0, count: 1, radius: 0.0, hang: 0.0, bright: false }
-            m.exits.push(Thing { x: x, y: y, angle: angle, kind: none, sector: m.sector_at(x, y) })
-        } else if flags & 2 != 0 && flags & 16 == 0 {
-            // Medium skill, single player.
-            if doom.things.kind(what) is .Some(k) {
-                m.things.push(Thing { x: x, y: y, angle: angle, kind: k, sector: m.sector_at(x, y) })
-                for f in k.frame..(k.frame + k.count) {
-                    for r in 1..9u64 {
-                        if g.view(k.sprite, f, r) is .Some(v) { g.want_sprite(w, v.pic) }
-                    }
-                }
-            }
+            m.exits.push(t)
+        } else if flags & 16 == 0 {
+            m.things.push(t)
         }
     }
 
+    build_grid(mut m)
+    if n == 8 {
+        m.boss = if e == 1 { doom.monsters.BARON } else if e == 2 { doom.monsters.CYBER } else { doom.monsters.SPIDER }
+        m.boss_act = if e == 1 || e == 4 { 38 } else { 0 }
+    } else if n == 6 && e == 4 {
+        m.boss = doom.monsters.CYBER
+        m.boss_act = 109
+    }
     m.sky = g.texture(doom.wad.name_of("SKY1") + ((e - 1) << 24u64))
     g.want_texture(w, m.sky)
     .Some(move m)

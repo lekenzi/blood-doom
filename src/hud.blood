@@ -1,0 +1,247 @@
+/// Everything drawn flat on the screen: weapon, status bar, messages, automap and tally.
+///
+/// Positions are in Doom's own 320x200, drawn at twice the size.
+namespace doom.hud
+
+const W: u64 = 640
+const H: u64 = 400
+
+/// Draws a picture with its top left at (x, y), after its own offset. `shade` is a shade row.
+fn picture(g: doom.gfx.Gfx, p: doom.gfx.Pic, mut fb: [u32], x0: i32, y0: i32, shade: u64, bottom: u64, ghost: bool, tic: u64) {
+    let x: i32 = x0 - p.left
+    let y: i32 = y0 - p.top
+    for u in 0..p.w {
+        let sx: i32 = (x + u.to_i32()) * 2
+        if sx < 0 || sx >= W.to_i32() { continue }
+        for v in 0..p.h {
+            let sy: i32 = (y + v.to_i32()) * 2
+            if sy < 0 || sy >= bottom.to_i32() { continue }
+            let c: u16 = p.pix[u * p.h + v]
+            if c == doom.gfx.HOLE { continue }
+            let at: u64 = sy.to_u64() * W + sx.to_u64()
+            if ghost {
+                for k in [at, at + 1, at + W, at + W + 1] { fb[k] = doom.render.shimmer(fb[k], u, v, tic) }
+                continue
+            }
+            let colour: u32 = g.shade[shade * 256 + c.to_u64()]
+            fb[at] = colour
+            fb[at + 1] = colour
+            fb[at + W] = colour
+            fb[at + W + 1] = colour
+        }
+    }
+}
+
+fn draw(g: doom.gfx.Gfx, mut fb: [u32], name: u64, x: i32, y: i32) {
+    if g.ui_names.lookup(name) is .Some(id) { picture(g, g.ui[id], mut fb, x, y, 0, H, false, 0) }
+}
+
+/// A number whose last digit ends at `x`.
+fn number(g: doom.gfx.Gfx, mut fb: [u32], font: str, n: i32, x: i32, y: i32, step: i32) {
+    let rest: u64 = std.num.max(n, 0).to_u64()
+    let at: i32 = x
+    loop {
+        at -= step
+        draw(g, mut fb, doom.gfx.numbered(font, rest % 10, 1), at, y)
+        rest = rest / 10
+        if rest == 0 { return }
+    }
+}
+
+fn text_width(g: doom.gfx.Gfx, s: str) -> i32 {
+    let wide: i32 = 0
+    for i in 0..s.len() { wide += glyph_width(g, s.byte(i).to_u64()) }
+    wide
+}
+
+fn glyph_width(g: doom.gfx.Gfx, c: u64) -> i32 {
+    match g.ui_names.lookup(doom.gfx.numbered("STCFN", c, 3)) {
+        .Some(id) => g.ui[id].w.to_i32(),
+        .None => 4,
+    }
+}
+
+pub fn text(g: doom.gfx.Gfx, mut fb: [u32], s: str, x: i32, y: i32) {
+    let at: i32 = x
+    for i in 0..s.len() {
+        let c: u64 = s.byte(i).to_u64()
+        draw(g, mut fb, doom.gfx.numbered("STCFN", c, 3), at, y)
+        at += glyph_width(g, c)
+    }
+}
+
+fn centred(g: doom.gfx.Gfx, mut fb: [u32], s: str, y: i32) {
+    text(g, mut fb, s, 160 - text_width(g, s) / 2, y)
+}
+
+pub fn weapon(g: doom.gfx.Gfx, mut fb: [u32], w: doom.play.World, light: i32, fixed: u64) {
+    let a: doom.arms.Arm = w.p.arm
+    // Sways as the player walks, and holds still to fire.
+    let sway: f64 = if a.state == doom.arms.READY { std.f64.min((w.p.mx * w.p.mx + w.p.my * w.p.my) / 4.0, 16.0) } else { 0.0 }
+    let turn: f64 = w.tic.to_f64() * std.f64.TAU / 64.0
+    let x: i32 = (1.0 + sway * turn.cos()).to_i32()
+    let y: i32 = (a.y + sway * turn.sin().abs()).to_i32() - 16
+    let row: u64 = if fixed != 0 { fixed } else { (std.num.clamp(15 - (light >> 4i32), 0, 15) * 2).to_u64() }
+    let ghost: bool = w.p.powers[1] > 128 || w.p.powers[1] & 8 != 0
+    if g.view(doom.wad.name_of(doom.arms.SPRITES[a.weapon]), doom.arms.frame(a, w.tic), 0) is .Some(v) {
+        picture(g, g.sprites[v.pic], mut fb, x, y, row, doom.render.VIEW, ghost, w.tic)
+    }
+    if a.flash > 0 && a.weapon != 0 && a.weapon != 7 {
+        if g.view(doom.wad.name_of(doom.arms.FLASHES[a.weapon]), a.flash_frame, 0) is .Some(v) {
+            picture(g, g.sprites[v.pic], mut fb, x, y, fixed, doom.render.VIEW, false, w.tic)
+        }
+    }
+}
+
+fn face(p: doom.play.Player, tic: u64) -> u64 {
+    if p.dead { return doom.wad.name_of("STFDEAD0") }
+    if p.powers[0] > 0 { return doom.wad.name_of("STFGOD0") }
+    let pain: u64 = (std.num.clamp(100 - p.hp, 0, 99) / 20).to_u64()
+    if p.hurt > 20 { return doom.gfx.numbered("STFOUCH", pain, 1) }
+    if p.hurt > 0 { return doom.gfx.numbered("STFKILL", pain, 1) }
+    if p.message_for > 70 && p.arm.pending != 99 { return doom.gfx.numbered("STFEVL", pain, 1) }
+    // Glances about now and then.
+    let glance: [u64; 8] = [1, 1, 0, 1, 2, 1, 0, 2]
+    doom.gfx.numbered("STFST", pain * 10 + glance[tic / 18 % 8], 2)
+}
+
+pub fn status(g: doom.gfx.Gfx, mut fb: [u32], p: doom.play.Player, tic: u64) {
+    draw(g, mut fb, doom.wad.name_of("STBAR"), 0, 168)
+    draw(g, mut fb, doom.wad.name_of("STARMS"), 104, 168)
+    let slot: u64 = doom.arms.ammo_of(p.arm.weapon)
+    if slot < 4 { number(g, mut fb, "STTNUM", p.ammo[slot], 44, 171, 14) }
+    number(g, mut fb, "STTNUM", p.hp, 90, 171, 14)
+    draw(g, mut fb, doom.wad.name_of("STTPRCNT"), 90, 171)
+    number(g, mut fb, "STTNUM", p.armor, 221, 171, 14)
+    draw(g, mut fb, doom.wad.name_of("STTPRCNT"), 221, 171)
+    for i in 1..7u64 {
+        let at: i32 = i.to_i32() - 1
+        draw(g, mut fb, doom.gfx.numbered(if p.owned[i] { "STYSNUM" } else { "STGNUM" }, i + 1, 1), 111 + at % 3 * 12, 172 + at / 3 * 10)
+    }
+    draw(g, mut fb, face(p, tic), 143, 168)
+    for k in 0..3u64 {
+        if p.keys & (1u32 << k.to_u32()) != 0 { draw(g, mut fb, doom.gfx.numbered("STKEYS", k, 1), 239, 171 + k.to_i32() * 10) }
+    }
+    // Listed on the bar as bullets, shells, rockets, cells.
+    let most: [i32; 4] = [200, 50, 50, 300]
+    for k in 0..4u64 {
+        let y: i32 = 173 + k.to_i32() * 6
+        number(g, mut fb, "STYSNUM", p.ammo[k], 288, y, 4)
+        number(g, mut fb, "STYSNUM", if p.backpack { most[k] * 2 } else { most[k] }, 314, y, 4)
+    }
+}
+
+/// Washes the view with a colour, `part` of `of`.
+fn wash(mut fb: [u32], red: u32, green: u32, blue: u32, part: u32, of: u32) {
+    let keep: u32 = of - part
+    for i in 0..(W * doom.render.VIEW) {
+        let c: u32 = fb[i]
+        let r: u32 = ((c & 255) * keep + red * part) / of
+        let g: u32 = (((c >> 8u32) & 255) * keep + green * part) / of
+        let b: u32 = (((c >> 16u32) & 255) * keep + blue * part) / of
+        fb[i] = r | (g << 8u32) | (b << 16u32) | 0xff00_0000u32
+    }
+}
+
+pub fn tint(mut fb: [u32], p: doom.play.Player) {
+    let fury: i32 = if p.berserk && p.arm.weapon == 0 { 6 } else { 0 }
+    let red: i32 = std.num.max(p.hurt, fury)
+    if p.dead {
+        wash(mut fb, 255, 0, 0, 3, 9)
+    } else if red > 0 {
+        wash(mut fb, 255, 0, 0, std.num.min((red + 7) / 8, 5).to_u32(), 9)
+    } else if p.glow > 0 {
+        wash(mut fb, 215, 186, 69, std.num.min((p.glow + 7) / 8, 4).to_u32(), 8)
+    } else if p.powers[2] > 128 || p.powers[2] & 8 != 0 {
+        wash(mut fb, 0, 255, 0, 1, 8)
+    }
+}
+
+// ── Automap ────────────────────────────────────────────────────────────────────────────────────
+
+fn stroke(mut fb: [u32], x1: f64, y1: f64, x2: f64, y2: f64, colour: u32) {
+    // Clip to the view, then step along the longer axis.
+    let from: f64 = 0.0
+    let to: f64 = 1.0
+    let dx: f64 = x2 - x1
+    let dy: f64 = y2 - y1
+    let ps: [f64; 4] = [0.0 - dx, dx, 0.0 - dy, dy]
+    let qs: [f64; 4] = [x1, W.to_f64() - 1.0 - x1, y1, doom.render.VIEW.to_f64() - 1.0 - y1]
+    for k in 0..4u64 {
+        if ps[k] == 0.0 {
+            if qs[k] < 0.0 { return }
+        } else if ps[k] < 0.0 {
+            from = std.f64.max(from, qs[k] / ps[k])
+        } else {
+            to = std.f64.min(to, qs[k] / ps[k])
+        }
+    }
+    if from >= to { return }
+    let steps: f64 = std.f64.max((std.f64.max(dx.abs(), dy.abs()) * (to - from)).ceil(), 1.0)
+    for k in 0..(steps.to_u64() + 1) {
+        let t: f64 = from + (to - from) * k.to_f64() / steps
+        fb[(y1 + dy * t).to_u64() * W + (x1 + dx * t).to_u64()] = colour
+    }
+}
+
+pub fn automap(g: doom.gfx.Gfx, mut fb: [u32], m: doom.level.Level, seen: Vec<bool>, p: doom.play.Player, eye: doom.render.Eye, title: str) {
+    for i in 0..(W * doom.render.VIEW) { fb[i] = 0xff00_0000u32 }
+    let scale: f64 = 0.2
+    for i in 0..m.lines.len() {
+        let l: doom.level.Line = m.lines[i]
+        // Flag 128 keeps a line off the map for good.
+        if l.flags & 128 != 0 || !seen[i] && !p.mapped { continue }
+        let colour: u64 = 96
+        if seen[i] {
+            if l.bs == doom.level.NONE || l.flags & 32 != 0 {
+                colour = 176
+            } else if m.sectors[l.fs].floor != m.sectors[l.bs].floor {
+                colour = 64
+            } else if m.sectors[l.fs].ceil != m.sectors[l.bs].ceil {
+                colour = 231
+            } else {
+                continue
+            }
+        }
+        let x: f64 = 320.0 + (l.x1 - eye.x) * scale
+        let y: f64 = 168.0 - (l.y1 - eye.y) * scale
+        stroke(mut fb, x, y, x + l.dx * scale, y - l.dy * scale, g.shade[colour])
+    }
+    let c: f64 = eye.angle.cos() * 8.0
+    let s: f64 = eye.angle.sin() * 8.0
+    let white: u32 = g.shade[4]
+    stroke(mut fb, 320.0 - c, 168.0 + s, 320.0 + c, 168.0 - s, white)
+    stroke(mut fb, 320.0 + c, 168.0 - s, 320.0 - s * 0.6, 168.0 - c * 0.6, white)
+    stroke(mut fb, 320.0 + c, 168.0 - s, 320.0 + s * 0.6, 168.0 + c * 0.6, white)
+    text(g, mut fb, title, 4, 156)
+}
+
+// ── Between maps ───────────────────────────────────────────────────────────────────────────────
+
+fn share(got: i32, of: i32) -> i32 { if of <= 0 { 100 } else { got * 100 / of } }
+
+pub fn tally(g: doom.gfx.Gfx, mut fb: [u32], w: doom.play.World, title: str) {
+    draw(g, mut fb, doom.wad.name_of("INTERPIC"), 0, 0)
+    centred(g, mut fb, "$title FINISHED", 30)
+    let names: [str; 3] = ["KILLS", "ITEMS", "SECRETS"]
+    let got: [i32; 3] = [share(w.p.kills, w.all_kills), share(w.p.items, w.all_items), share(w.p.secrets, w.all_secrets)]
+    for k in 0..3u64 {
+        let y: i32 = 70 + k.to_i32() * 20
+        text(g, mut fb, names[k], 100, y)
+        let n: i32 = got[k]
+        let figure: str = "$n%"
+        text(g, mut fb, figure, 220 - text_width(g, figure), y)
+    }
+    let seconds: u64 = w.tic / 35
+    let minutes: u64 = seconds / 60
+    let rest: u64 = seconds % 60
+    let time: str = if rest < 10 { "$minutes:0$rest" } else { "$minutes:$rest" }
+    text(g, mut fb, "TIME", 100, 130)
+    text(g, mut fb, time, 220 - text_width(g, time), 130)
+    centred(g, mut fb, "PRESS USE TO CONTINUE", 170)
+}
+
+pub fn message(g: doom.gfx.Gfx, mut fb: [u32], p: doom.play.Player) {
+    if p.message_for > 0 { text(g, mut fb, p.message, 2, 2) }
+    if p.dead && p.dead_for > 35 { centred(g, mut fb, "YOU DIED. PRESS USE TO TRY AGAIN", 80) }
+}
